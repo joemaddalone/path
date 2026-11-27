@@ -15,8 +15,6 @@ export const time = () => {
   };
 };
 
-
-
 export const clock = (canvas) => {
   const w = 250;
   const h = 250;
@@ -29,52 +27,35 @@ export const clock = (canvas) => {
   const clockSize = 240;
   const clockRadius = clockSize / 2;
 
+  // Static clock face compiled once into Path2D
+  const face = new Path()
+    .circle(clockSize, cx, cy)
+    .radialLines(clockSize, clockSize * 0.9, 12, cx, cy)
+    .radialLines(clockSize, clockSize * 0.95, 60, cx, cy)
+    .toPath2D();
+
   const animate = () => {
     ctx.clearRect(0, 0, w, h);
-    const c = new Path().circle(clockSize, w / 2, h / 2).toString();
+
     ctx.strokeStyle = 'black';
-    ctx.stroke(new Path2D(c));
-    const r1 = new Path()
-      .radialLines(clockSize, clockSize * 0.9, 12, cx, cy)
-      .toString();
-    ctx.stroke(new Path2D(r1));
-    const r2 = new Path()
-      .radialLines(clockSize, clockSize * 0.95, 60, cx, cy)
-      .toString();
-    ctx.stroke(new Path2D(r2));
-    const hourEnd = degreeToAngle(time().hour, 12, cx, cy, clockRadius * 0.5);
-    const hourHand = new Path()
-      .M(cx, cy)
-      .lineTo(hourEnd.ex, hourEnd.ey)
-      .toString();
+    ctx.stroke(face);
+
+    const now = time();
+
+    const hourEnd = degreeToAngle(now.hour, 12, cx, cy, clockRadius * 0.5);
     ctx.strokeStyle = 'green';
-    ctx.stroke(new Path2D(hourHand));
-    const minuteEnd = degreeToAngle(
-      time().minute,
-      60,
-      cx,
-      cy,
-      clockRadius * 0.75,
-    );
-    const minuteHand = new Path()
-      .M(cx, cy)
-      .lineTo(minuteEnd.ex, minuteEnd.ey)
-      .toString();
+    new Path().M(cx, cy).lineTo(hourEnd.ex, hourEnd.ey).toCanvas(ctx);
+    ctx.stroke();
+
+    const minuteEnd = degreeToAngle(now.minute, 60, cx, cy, clockRadius * 0.75);
     ctx.strokeStyle = 'blue';
-    ctx.stroke(new Path2D(minuteHand));
-    const secondEnd = degreeToAngle(
-      time().second,
-      60,
-      cx,
-      cy,
-      clockRadius * 0.9,
-    );
-    const secondHand = new Path()
-      .M(cx, cy)
-      .lineTo(secondEnd.ex, secondEnd.ey)
-      .toString();
+    new Path().M(cx, cy).lineTo(minuteEnd.ex, minuteEnd.ey).toCanvas(ctx);
+    ctx.stroke();
+
+    const secondEnd = degreeToAngle(now.second, 60, cx, cy, clockRadius * 0.9);
     ctx.strokeStyle = 'red';
-    ctx.stroke(new Path2D(secondHand));
+    new Path().M(cx, cy).lineTo(secondEnd.ex, secondEnd.ey).toCanvas(ctx);
+    ctx.stroke();
 
     requestAnimationFrame(animate);
   };

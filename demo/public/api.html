@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Web site created using create-snowpack-app"
+      content="API reference for @joemaddalone/path"
     />
     <title>@joemaddalone/path</title>
     <link
@@ -30,10 +30,21 @@
       </div>
 
       <h2 class="ui-header">API</h2>
+      <nav class="api-toc" aria-label="API sections">
+        <a href="#primitives">Primitives</a>
+        <a href="#friendly">Friendly</a>
+        <a href="#helpers">Helpers</a>
+        <a href="#metrics">Geometry &amp; Metrics</a>
+        <a href="#composition">Composition</a>
+        <a href="#transforms">Transformations</a>
+        <a href="#output">Output &amp; Adapters</a>
+        <a href="#utilities">Macros &amp; Static</a>
+        <a href="#shapes">Shapes</a>
+      </nav>
 
       <h3 class="ui-header">Install</h3>
 
-      <pre><code class="language-js">npm install @joemaddalone/path</code></pre>
+      <pre><code class="language-bash">npm install @joemaddalone/path</code></pre>
 
       <h3 class="ui-header">Basic Usage</h3>
 
@@ -45,27 +56,75 @@ const square = ({ x, y, size }) => {
     .right(size) // draw line right to relative "size" px
     .down(size) // draw line down to relative "size" px
     .left(size) // draw line left to relative "size" px
-    .close() // draw line back to first point
+    .close(); // draw line back to first point
 };</code></pre>
 
-      <h3 class="ui-header">Primitives</h3>
+      <h3 id="primitives" class="ui-header">Primitives</h3>
       <p>
-        For every svg path command there is an equivalent command available in
-        path.
+        For every SVG path command there is an equivalent command available in
+        <code>Path</code>. Uppercase commands use absolute coordinates;
+        lowercase commands use relative coordinates.
       </p>
       <div class="primitive"></div>
 
-      <h3 class="ui-header">Friendly</h3>
+      <h3 id="friendly" class="ui-header">Friendly</h3>
       <p>
-        And then for most of these is there is a semantically named helper
-        method. Not required, but for complex paths it may be easier to read for
-        those not familiar with path commmands.
+        For most primitives there is a semantically named helper method. Not
+        required, but for complex paths it may be easier to read for those not
+        familiar with path commands.
       </p>
       <div class="friendly"></div>
 
-      <h3 class="ui-header">Helpers</h3>
+      <h3 id="helpers" class="ui-header">Helpers</h3>
       <p>Some additional path command helpers:</p>
       <div class="helpers"></div>
+
+      <h3 id="metrics" class="ui-header">Cursor State &amp; Geometry Metrics</h3>
+      <p>
+        Every <code>Path</code> tracks pen state and computes geometry
+        mathematically with zero DOM dependencies, so all metric methods work in
+        Node.js, SSR, Web Workers, and headless environments.
+      </p>
+      <div class="metrics"></div>
+
+      <h3 id="composition" class="ui-header">Composition &amp; Manipulation</h3>
+      <p>
+        Methods for copying, joining, reversing, and normalizing paths. Mutating
+        methods return <code>this</code> for chaining; call
+        <code>clone()</code> first to keep the original untouched.
+      </p>
+      <div class="composition"></div>
+
+      <h3 id="transforms" class="ui-header">Transformations</h3>
+      <p>
+        Geometric transforms are baked directly into path coordinates rather
+        than wrapped in <code>&lt;g transform&gt;</code> groups. Each method
+        mutates the path, updates metrics, and returns <code>this</code> for
+        chaining.
+      </p>
+      <div class="transforms"></div>
+
+      <h3 id="output" class="ui-header">Output &amp; Adapters</h3>
+      <p>
+        Serialize or render a <code>Path</code> to SVG strings, DOM elements,
+        Canvas 2D contexts, <code>Path2D</code> instances, or plain
+        JSON-serializable descriptors. Output adapters never mutate the path.
+      </p>
+      <div class="output"></div>
+
+      <h3 id="utilities" class="ui-header">Macros &amp; Static Utilities</h3>
+      <p>
+        Extend <code>Path</code> with custom reusable commands or use the
+        built-in geometry helpers directly on the <code>Path</code> class.
+      </p>
+      <div class="utilities"></div>
+
+      <h3 id="shapes" class="ui-header">Shapes</h3>
+      <p>
+        Built-in shape macros included on every <code>Path</code> instance. See
+        <a href="macros.html">Macros</a> for visual examples.
+      </p>
+      <div class="shapes"></div>
     </div>
     <script type="module" src="api.js"></script>
     <script type="module" src="prism.js"></script>
