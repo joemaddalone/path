@@ -23,7 +23,7 @@
     "test:watch": "vitest",
     "clean": "rm -rf dist",
     "prepublishOnly": "npm run clean && npm test && npm run build",
-    "predeploy": "cd demo && npm install && npm run builder",
+    "predeploy": "npm run build && cd demo && unset npm_config_allow_scripts && npm install && npm run builder",
     "deploy": "gh-pages -d demo/public"
   },
   "keywords": [
