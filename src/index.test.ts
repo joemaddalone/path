@@ -256,3 +256,209 @@ describe("Path class", () => {
     );
   });
 });
+
+describe('Path cursor state', () => {
+  let path: Path;
+
+  beforeEach(() => {
+    path = new Path();
+  });
+
+  test('defaults to the origin', () => {
+    expect(path.currentPoint).toEqual({ x: 0, y: 0 });
+    expect(path.startPoint).toEqual({ x: 0, y: 0 });
+  });
+
+  test('tracks absolute and relative moves', () => {
+    path.M(100, 200);
+    expect(path.currentPoint).toEqual({ x: 100, y: 200 });
+    expect(path.startPoint).toEqual({ x: 100, y: 200 });
+
+    path.l(50, -30);
+    expect(path.currentPoint).toEqual({ x: 150, y: 170 });
+    expect(path.startPoint).toEqual({ x: 100, y: 200 });
+
+    path.m(-10, -10);
+    expect(path.currentPoint).toEqual({ x: 140, y: 160 });
+    expect(path.startPoint).toEqual({ x: 140, y: 160 });
+  });
+
+  test('returns to the subpath anchor on close', () => {
+    path.M(100, 200).l(50, -30).close();
+    expect(path.currentPoint).toEqual({ x: 100, y: 200 });
+    expect(path.startPoint).toEqual({ x: 100, y: 200 });
+  });
+
+  test('tracks horizontal and vertical lines', () => {
+    path.M(10, 10).H(40).V(70);
+    expect(path.currentPoint).toEqual({ x: 40, y: 70 });
+
+    path.h(-5).v(5);
+    expect(path.currentPoint).toEqual({ x: 35, y: 75 });
+  });
+
+  test('tracks curves, smooth curves and arcs', () => {
+    path.M(0, 0).C(10, 10, 20, 10, 30, 0);
+    expect(path.currentPoint).toEqual({ x: 30, y: 0 });
+
+    path.s(10, -10, 20, 0);
+    expect(path.currentPoint).toEqual({ x: 50, y: 0 });
+
+    path.S(60, -10, 70, 0);
+    expect(path.currentPoint).toEqual({ x: 70, y: 0 });
+
+    path.Q(80, -10, 90, 0);
+    expect(path.currentPoint).toEqual({ x: 90, y: 0 });
+
+    path.t(10, 0);
+    expect(path.currentPoint).toEqual({ x: 100, y: 0 });
+
+    path.T(110, 0);
+    expect(path.currentPoint).toEqual({ x: 110, y: 0 });
+
+    path.a(10, 10, 0, 0, 1, 20, 0);
+    expect(path.currentPoint).toEqual({ x: 130, y: 0 });
+
+    path.A(10, 10, 0, 0, 1, 150, 0);
+    expect(path.currentPoint).toEqual({ x: 150, y: 0 });
+  });
+
+  test('exposes copies that cannot corrupt internal state', () => {
+    path.M(10, 10);
+    const point = path.currentPoint;
+    point.x = 500;
+    expect(path.currentPoint).toEqual({ x: 10, y: 10 });
+  });
+});
+
+describe('Path geometry metrics', () => {
+  let path: Path;
+
+  beforeEach(() => {
+    path = new Path();
+  });
+
+  test('returns empty metrics for a new path', () => {
+    expect(path.getBBox()).toEqual({
+      minX: 0,
+      minY: 0,
+      maxX: 0,
+      maxY: 0,
+      width: 0,
+      height: 0,
+    });
+    expect(path.getTotalLength()).toBe(0);
+    expect(path.getPointAtLength(10)).toEqual({ x: 0, y: 0 });
+    expect(path.getTangentAt(10)).toEqual({ angle: 0, x: 1, y: 0 });
+  });
+
+  test('measures a straight line', () => {
+    path.M(0, 0).L(300, 400);
+    expect(path.getTotalLength()).toBeCloseTo(500, 8);
+    expect(path.getPointAtLength(250)).toEqual({ x: 150, y: 200 });
+    expect(path.getBBox()).toEqual({
+      minX: 0,
+      minY: 0,
+      maxX: 300,
+      maxY: 400,
+      width: 300,
+      height: 400,
+    });
+  });
+
+  test('clamps out of range distances', () => {
+    path.M(0, 0).L(300, 400);
+    expect(path.getPointAtLength(-50)).toEqual({ x: 0, y: 0 });
+    expect(path.getPointAtLength(1000)).toEqual({ x: 300, y: 400 });
+  });
+
+  test('computes a tight box for cubic curves', () => {
+    path.M(50, 50).C(50, 150, 150, 150, 150, 50);
+    expect(path.getBBox()).toEqual({
+      minX: 50,
+      minY: 50,
+      maxX: 150,
+      maxY: 125,
+      width: 100,
+      height: 75,
+    });
+  });
+
+  test('measures a circle drawn with arcs', () => {
+    path.circle(100, 10, 10);
+    expect(path.getTotalLength()).toBeCloseTo(100 * Math.PI, 6);
+
+    const bbox = path.getBBox();
+    expect(bbox.minX).toBeCloseTo(-40, 6);
+    expect(bbox.minY).toBeCloseTo(-40, 6);
+    expect(bbox.maxX).toBeCloseTo(60, 6);
+    expect(bbox.maxY).toBeCloseTo(60, 6);
+    expect(bbox.width).toBeCloseTo(100, 6);
+    expect(bbox.height).toBeCloseTo(100, 6);
+
+    // A quarter of the circumference reaches the bottom of the circle.
+    const quarter = (100 * Math.PI) / 4;
+    const mid = path.getPointAtLength(quarter);
+    expect(mid.x).toBeCloseTo(10, 6);
+    expect(mid.y).toBeCloseTo(60, 6);
+
+    const tangent = path.getTangentAt(quarter);
+    expect(tangent.angle).toBeCloseTo(180, 6);
+    expect(tangent.x).toBeCloseTo(-1, 6);
+  });
+
+  test('measures composite shapes', () => {
+    path.rect(100, 50, 10, 10);
+    expect(path.getBBox()).toEqual({
+      minX: -40,
+      minY: -15,
+      maxX: 60,
+      maxY: 35,
+      width: 100,
+      height: 50,
+    });
+    expect(path.getTotalLength()).toBeCloseTo(300, 8);
+  });
+
+  test('sums subpaths without counting traversal jumps', () => {
+    path.M(0, 0).L(10, 0).M(100, 100).L(110, 100);
+    expect(path.getTotalLength()).toBeCloseTo(20, 8);
+
+    const point = path.getPointAtLength(15);
+    expect(point.x).toBeCloseTo(105, 8);
+    expect(point.y).toBeCloseTo(100, 8);
+  });
+
+  test('includes the closing segment in metrics', () => {
+    path.M(0, 0).L(100, 0).L(100, 100).close();
+    expect(path.getTotalLength()).toBeCloseTo(
+      100 + 100 + 100 * Math.SQRT2,
+      6,
+    );
+    expect(path.currentPoint).toEqual({ x: 0, y: 0 });
+  });
+
+  test('handles degenerate segments without NaN', () => {
+    path.M(50, 50).l(0, 0).L(50, 50);
+    expect(path.getTotalLength()).toBe(0);
+    expect(path.getBBox()).toEqual({
+      minX: 50,
+      minY: 50,
+      maxX: 50,
+      maxY: 50,
+      width: 0,
+      height: 0,
+    });
+    expect(path.getPointAtLength(0)).toEqual({ x: 50, y: 50 });
+    expect(Number.isFinite(path.getTangentAt(0).angle)).toBe(true);
+  });
+
+  test('invalidates cached metrics when commands are added', () => {
+    path.M(0, 0).L(100, 0);
+    expect(path.getTotalLength()).toBeCloseTo(100, 8);
+
+    path.L(100, 100);
+    expect(path.getTotalLength()).toBeCloseTo(200, 8);
+    expect(path.getBBox().height).toBeCloseTo(100, 8);
+  });
+});

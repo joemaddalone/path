@@ -1,5 +1,17 @@
 import docs from "./docs";
 import * as mathUtils from "./utils/math";
+import {
+  buildLengthIndex,
+  computeBoundingBox,
+  normalizePoint,
+  pointAtLength,
+  tangentAtLength,
+  type BoundingBox,
+  type LengthIndex,
+  type PathSegment,
+  type Point,
+  type Tangent,
+} from "./utils/geometry";
 
 /**
  * Path Class - A comprehensive SVG path builder
@@ -22,6 +34,24 @@ export default class Path {
   /** Array to store SVG path command strings */
   private pathData: string[];
 
+  /** Parsed geometry mirroring every command, used for pen tracking and metrics */
+  private segments: PathSegment[];
+
+  /** Instantaneous pen position */
+  private pen: Point;
+
+  /** Anchor of the current subpath, established by the most recent move */
+  private subpathStart: Point;
+
+  /** Last cubic control point, reflected by smooth cubic commands */
+  private lastCubicControl: Point | null;
+
+  /** Last quadratic control point, reflected by smooth quadratic commands */
+  private lastQuadControl: Point | null;
+
+  /** Cached arc-length index, keyed by the number of recorded segments */
+  private lengthIndexCache: { version: number; index: LengthIndex } | null;
+
   /**
    * Constructor - Initializes a new Path instance
    *
@@ -32,8 +62,40 @@ export default class Path {
    */
   constructor() {
     this.pathData = [];
+    this.segments = [];
+    this.pen = { x: 0, y: 0 };
+    this.subpathStart = { x: 0, y: 0 };
+    this.lastCubicControl = null;
+    this.lastQuadControl = null;
+    this.lengthIndexCache = null;
     return this;
   }
+
+  // ============================================================================
+  // INTERNAL STATE HELPERS
+  // ============================================================================
+
+  /** Resolve command coordinates against the current pen position */
+  private resolvePoint = (
+    x: number,
+    y: number,
+    relative: boolean
+  ): Point =>
+    normalizePoint(
+      relative ? { x: this.pen.x + x, y: this.pen.y + y } : { x, y }
+    );
+
+  /** Reflect the previous control point for smooth (S/s, T/t) commands */
+  private reflectControl = (control: Point | null): Point =>
+    control
+      ? { x: 2 * this.pen.x - control.x, y: 2 * this.pen.y - control.y }
+      : { ...this.pen };
+
+  /** Forget control points after a command that breaks curve continuity */
+  private resetControls = (): void => {
+    this.lastCubicControl = null;
+    this.lastQuadControl = null;
+  };
 
   // ============================================================================
   // STATIC UTILITY METHODS
@@ -189,6 +251,11 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   moveTo = (x: number, y: number, relative = false): Path => {
+    const end = this.resolvePoint(x, y, relative);
+    this.segments.push({ type: "move", start: { ...this.pen }, end });
+    this.pen = end;
+    this.subpathStart = { ...end };
+    this.resetControls();
     this.pathData.push(`${relative ? "m" : "M"}${x} ${y}`);
     return this;
   };
@@ -205,6 +272,10 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   lineTo = (x: number, y: number, relative = false): Path => {
+    const end = this.resolvePoint(x, y, relative);
+    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.pen = end;
+    this.resetControls();
     this.pathData.push(`${relative ? "l" : "L"}${x} ${y}`);
     return this;
   };
@@ -220,6 +291,13 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   horizontalTo = (x: number, relative = false): Path => {
+    const end = normalizePoint({
+      x: relative ? this.pen.x + x : x,
+      y: this.pen.y,
+    });
+    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.pen = end;
+    this.resetControls();
     this.pathData.push(`${relative ? "h" : "H"}${x}`);
     return this;
   };
@@ -235,6 +313,13 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   verticalTo = (x: number, relative = false): Path => {
+    const end = normalizePoint({
+      x: this.pen.x,
+      y: relative ? this.pen.y + x : x,
+    });
+    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.pen = end;
+    this.resetControls();
     this.pathData.push(`${relative ? "v" : "V"}${x}`);
     return this;
   };
@@ -260,6 +345,17 @@ export default class Path {
     ey: number,
     relative = false
   ): Path => {
+    const control = this.resolvePoint(cx, cy, relative);
+    const end = this.resolvePoint(ex, ey, relative);
+    this.segments.push({
+      type: "quad",
+      start: { ...this.pen },
+      control,
+      end,
+    });
+    this.pen = end;
+    this.lastQuadControl = control;
+    this.lastCubicControl = null;
     this.pathData.push(`${relative ? "q" : "Q"}${cx} ${cy} ${ex} ${ey}`);
     return this;
   };
@@ -277,6 +373,17 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   tCurveTo = (ex: number, ey: number, relative = false): Path => {
+    const control = this.reflectControl(this.lastQuadControl);
+    const end = this.resolvePoint(ex, ey, relative);
+    this.segments.push({
+      type: "quad",
+      start: { ...this.pen },
+      control,
+      end,
+    });
+    this.pen = end;
+    this.lastQuadControl = control;
+    this.lastCubicControl = null;
     this.pathData.push(`${relative ? "t" : "T"}${ex} ${ey}`);
     return this;
   };
@@ -306,6 +413,19 @@ export default class Path {
     ey: number,
     relative = false
   ): Path => {
+    const control1 = this.resolvePoint(cx1, cy1, relative);
+    const control2 = this.resolvePoint(cx2, cy2, relative);
+    const end = this.resolvePoint(ex, ey, relative);
+    this.segments.push({
+      type: "cubic",
+      start: { ...this.pen },
+      control1,
+      control2,
+      end,
+    });
+    this.pen = end;
+    this.lastCubicControl = control2;
+    this.lastQuadControl = null;
     this.pathData.push(
       `${relative ? "c" : "C"}${cx1} ${cy1} ${cx2} ${cy2} ${ex} ${ey}`
     );
@@ -333,6 +453,19 @@ export default class Path {
     ey: number,
     relative = false
   ): Path => {
+    const control1 = this.reflectControl(this.lastCubicControl);
+    const control2 = this.resolvePoint(cx, cy, relative);
+    const end = this.resolvePoint(ex, ey, relative);
+    this.segments.push({
+      type: "cubic",
+      start: { ...this.pen },
+      control1,
+      control2,
+      end,
+    });
+    this.pen = end;
+    this.lastCubicControl = control2;
+    this.lastQuadControl = null;
     this.pathData.push(`${relative ? "s" : "S"}${cx} ${cy} ${ex} ${ey}`);
     return this;
   };
@@ -367,6 +500,19 @@ export default class Path {
     ey: number,
     relative = false
   ): Path => {
+    const end = this.resolvePoint(ex, ey, relative);
+    this.segments.push({
+      type: "arc",
+      start: { ...this.pen },
+      end,
+      rx,
+      ry,
+      rotation,
+      arc,
+      sweep,
+    });
+    this.pen = end;
+    this.resetControls();
     this.pathData.push(
       `${
         relative ? "a" : "A"
@@ -384,8 +530,105 @@ export default class Path {
    * @returns {Path} The Path instance for chaining
    */
   close = (): Path => {
+    this.segments.push({
+      type: "close",
+      start: { ...this.pen },
+      end: { ...this.subpathStart },
+    });
+    this.pen = { ...this.subpathStart };
+    this.resetControls();
     this.pathData.push("z");
     return this;
+  };
+
+  // ============================================================================
+  // CURSOR STATE & GEOMETRY METRICS
+  // ============================================================================
+
+  /**
+   * The position where the pen currently rests.
+   *
+   * Updated after every command, and reset to `startPoint` by `close()`.
+   * Defaults to `{ x: 0, y: 0 }` on a new instance.
+   *
+   * @returns {Point} The current pen coordinates
+   */
+  get currentPoint(): Point {
+    return { ...this.pen };
+  }
+
+  /**
+   * The anchor of the current subpath.
+   *
+   * Established by the most recent move command and preserved across every
+   * drawing command until the next move.
+   *
+   * @returns {Point} The subpath anchor coordinates
+   */
+  get startPoint(): Point {
+    return { ...this.subpathStart };
+  }
+
+  /**
+   * Calculate the tight mathematical bounding box of the drawn path.
+   *
+   * Curves contribute their true extrema and arcs their swept extrema, so the
+   * result is not inflated by control points. Requires no DOM.
+   *
+   * @returns {BoundingBox} minX, minY, maxX, maxY, width and height
+   */
+  getBBox = (): BoundingBox => computeBoundingBox(this.segments);
+
+  /**
+   * Calculate the total arc length of every drawn segment.
+   *
+   * Invisible jumps between disjoint subpaths are excluded.
+   *
+   * @returns {number} Total length in user units (>= 0)
+   */
+  getTotalLength = (): number => this.getLengthIndex().total;
+
+  /**
+   * Get the coordinates at a given distance along the path.
+   *
+   * Distances below zero clamp to the start of the path and distances beyond
+   * the total length clamp to its end.
+   *
+   * @param {number} distance - Distance from the beginning of the path
+   * @returns {Point} Coordinates at that distance
+   */
+  getPointAtLength = (distance: number): Point => {
+    const index = this.getLengthIndex();
+    if (!index.samplers.length) return { ...this.pen };
+    return pointAtLength(index, distance);
+  };
+
+  /**
+   * Get the trajectory direction at a given distance along the path.
+   *
+   * Distances are clamped the same way as `getPointAtLength`.
+   *
+   * @param {number} distance - Distance from the beginning of the path
+   * @returns {Tangent} Angle in degrees plus the normalized direction vector
+   */
+  getTangentAt = (distance: number): Tangent => {
+    const index = this.getLengthIndex();
+    if (!index.samplers.length) return { angle: 0, x: 1, y: 0 };
+    return tangentAtLength(index, distance);
+  };
+
+  /** Lazily build and cache the cumulative arc-length table */
+  private getLengthIndex = (): LengthIndex => {
+    if (
+      !this.lengthIndexCache ||
+      this.lengthIndexCache.version !== this.segments.length
+    ) {
+      this.lengthIndexCache = {
+        version: this.segments.length,
+        index: buildLengthIndex(this.segments),
+      };
+    }
+    return this.lengthIndexCache.index;
   };
 
   // ============================================================================
@@ -1261,3 +1504,5 @@ export default class Path {
     return this;
   };
 }
+
+export type { BoundingBox, Point, Tangent };

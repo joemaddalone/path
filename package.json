@@ -1,6 +1,6 @@
 {
   "name": "@joemaddalone/path",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "a simple svg path generation utility",
   "types": "dist/index.d.ts",
   "main": "dist/index.js",
