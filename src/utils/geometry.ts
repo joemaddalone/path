@@ -1327,3 +1327,269 @@ export const transformSegments = (
   segments: PathSegment[],
   matrix: Matrix
 ): PathSegment[] => segments.map((segment) => transformSegment(segment, matrix));
+
+// ============================================================================
+// CANVAS OUTPUT ADAPTERS
+// ============================================================================
+
+/**
+ * Structural view of a Canvas 2D path sink.
+ *
+ * `HTMLCanvasElement` contexts and `Path2D` both satisfy it, as does any custom
+ * recorder, which keeps the adapter free of DOM type dependencies.
+ */
+export interface CanvasPathSink {
+  beginPath?(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  quadraticCurveTo(cpx: number, cpy: number, x: number, y: number): void;
+  bezierCurveTo(
+    cp1x: number,
+    cp1y: number,
+    cp2x: number,
+    cp2y: number,
+    x: number,
+    y: number
+  ): void;
+  ellipse?(
+    x: number,
+    y: number,
+    radiusX: number,
+    radiusY: number,
+    rotation: number,
+    startAngle: number,
+    endAngle: number,
+    counterclockwise?: boolean
+  ): void;
+  arc?(
+    x: number,
+    y: number,
+    radius: number,
+    startAngle: number,
+    endAngle: number,
+    counterclockwise?: boolean
+  ): void;
+  closePath(): void;
+}
+
+/** Options accepted by {@link renderSegmentsToCanvas}. */
+export interface ToCanvasOptions {
+  /** Invoke `ctx.beginPath()` before drawing; defaults to `true`. */
+  beginPath?: boolean;
+}
+
+/** Minimal document surface required to build an SVG element. */
+export interface DocumentLike {
+  createElementNS(namespaceURI: string, qualifiedName: string): any;
+}
+
+/** Options accepted by `Path.toElement`. */
+export interface ToElementOptions {
+  /** Explicit document implementation, for SSR, JSDOM or test doubles. */
+  document?: DocumentLike;
+}
+
+/** Serializable, DOM-free description of a path for non-SVG consumers. */
+export interface PathDescriptor {
+  /** SVG `d` string. */
+  d: string;
+  /** Attributes supplied by the caller. */
+  attributes: Record<string, unknown>;
+  /** Tight bounding box of the drawn geometry. */
+  bbox: BoundingBox;
+  /** Total arc length. */
+  length: number;
+  /** Detached deep copy of the geometric segments. */
+  segments: PathSegment[];
+}
+
+/** SVG elliptical arc expressed in Canvas center parameterization. */
+export interface CanvasArcParameters {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  /** Ellipse axis rotation in radians. */
+  rotation: number;
+  /** Start angle in radians, measured in the unrotated ellipse frame. */
+  startAngle: number;
+  endAngle: number;
+  counterclockwise: boolean;
+}
+
+/**
+ * Convert an SVG endpoint-parameterized arc into Canvas center parameters.
+ *
+ * Implements the SVG implementation notes (F.6.5): radii are made positive,
+ * scaled up when they cannot span the chord, and the sweep flag decides the
+ * direction of travel. Angles are radians in the ellipse's own frame, ready for
+ * `ctx.ellipse(..., rotation, startAngle, endAngle, counterclockwise)`.
+ *
+ * @param {ArcSegment} segment - Absolute arc segment
+ * @returns {CanvasArcParameters | null} Null when the arc degenerates to a line
+ */
+export const arcToCanvasCenter = (
+  segment: ArcSegment
+): CanvasArcParameters | null => {
+  const { start, end, arc: largeArc, sweep } = segment;
+  let rx = Math.abs(segment.rx);
+  let ry = Math.abs(segment.ry);
+
+  if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+  if (rx === 0 || ry === 0) return null;
+  if (Math.abs(start.x - end.x) < EPSILON && Math.abs(start.y - end.y) < EPSILON)
+    return null;
+
+  const phi = (segment.rotation * Math.PI) / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+
+  const dx2 = (start.x - end.x) / 2;
+  const dy2 = (start.y - end.y) / 2;
+  const x1p = cosPhi * dx2 + sinPhi * dy2;
+  const y1p = -sinPhi * dx2 + cosPhi * dy2;
+
+  let rxSq = rx * rx;
+  let rySq = ry * ry;
+  const lambda = (x1p * x1p) / rxSq + (y1p * y1p) / rySq;
+  if (lambda > 1) {
+    const scale = Math.sqrt(lambda);
+    rx *= scale;
+    ry *= scale;
+    rxSq = rx * rx;
+    rySq = ry * ry;
+  }
+
+  const denominator = rxSq * y1p * y1p + rySq * x1p * x1p;
+  if (!(denominator > 0)) return null;
+
+  const sign = largeArc !== sweep ? 1 : -1;
+  const numerator = Math.max(
+    0,
+    rxSq * rySq - rxSq * y1p * y1p - rySq * x1p * x1p
+  );
+  const coefficient = sign * Math.sqrt(numerator / denominator);
+  const cxp = coefficient * ((rx * y1p) / ry);
+  const cyp = coefficient * (-(ry * x1p) / rx);
+
+  const cx = cosPhi * cxp - sinPhi * cyp + (start.x + end.x) / 2;
+  const cy = sinPhi * cxp + cosPhi * cyp + (start.y + end.y) / 2;
+
+  const ux = (x1p - cxp) / rx;
+  const uy = (y1p - cyp) / ry;
+  const vx = (-x1p - cxp) / rx;
+  const vy = (-y1p - cyp) / ry;
+
+  const startAngle = Math.atan2(uy, ux);
+  let delta = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+  if (sweep === 0 && delta > 0) delta -= TWO_PI;
+  else if (sweep === 1 && delta < 0) delta += TWO_PI;
+
+  return {
+    cx,
+    cy,
+    rx,
+    ry,
+    rotation: phi,
+    startAngle,
+    endAngle: startAngle + delta,
+    counterclockwise: sweep === 0,
+  };
+};
+
+/**
+ * Replay path segments onto a Canvas 2D path sink.
+ *
+ * Moves lift the pen between disjoint subpaths, arcs become `ellipse` calls
+ * (falling back to `arc` for circular geometry when `ellipse` is unavailable),
+ * and degenerate arcs collapse into lines. Nothing is drawn for an empty path,
+ * and no Path state is read beyond the supplied segment stream.
+ *
+ * @param {PathSegment[]} segments - Absolute segment stream
+ * @param {CanvasPathSink} ctx - Canvas context, Path2D or compatible recorder
+ * @param {ToCanvasOptions} [options] - Drawing options
+ */
+export const renderSegmentsToCanvas = (
+  segments: PathSegment[],
+  ctx: CanvasPathSink,
+  options: ToCanvasOptions = {}
+): void => {
+  if (segments.length === 0) return;
+  if (options.beginPath !== false && typeof ctx.beginPath === "function") {
+    ctx.beginPath();
+  }
+
+  for (const segment of segments) {
+    switch (segment.type) {
+      case "move":
+        ctx.moveTo(segment.end.x, segment.end.y);
+        break;
+
+      case "line":
+        ctx.lineTo(segment.end.x, segment.end.y);
+        break;
+
+      case "quad":
+        ctx.quadraticCurveTo(
+          segment.control.x,
+          segment.control.y,
+          segment.end.x,
+          segment.end.y
+        );
+        break;
+
+      case "cubic":
+        ctx.bezierCurveTo(
+          segment.control1.x,
+          segment.control1.y,
+          segment.control2.x,
+          segment.control2.y,
+          segment.end.x,
+          segment.end.y
+        );
+        break;
+
+      case "arc": {
+        const params = arcToCanvasCenter(segment);
+        if (!params) {
+          ctx.lineTo(segment.end.x, segment.end.y);
+          break;
+        }
+
+        if (typeof ctx.ellipse === "function") {
+          ctx.ellipse(
+            params.cx,
+            params.cy,
+            params.rx,
+            params.ry,
+            params.rotation,
+            params.startAngle,
+            params.endAngle,
+            params.counterclockwise
+          );
+        } else if (
+          Math.abs(params.rx - params.ry) <= 1e-9 &&
+          typeof ctx.arc === "function"
+        ) {
+          ctx.arc(
+            params.cx,
+            params.cy,
+            params.rx,
+            params.startAngle,
+            params.endAngle,
+            params.counterclockwise
+          );
+        } else {
+          throw new TypeError(
+            "Canvas sink does not implement ellipse(), which is required for elliptical arcs"
+          );
+        }
+        break;
+      }
+
+      case "close":
+        ctx.closePath();
+        break;
+    }
+  }
+};

@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeEach } from "vitest";
+import { expect, test, describe, beforeEach, vi } from "vitest";
 import Path from "./index";
 
 describe("Path class", () => {
@@ -1019,5 +1019,218 @@ describe("Path affine transform", () => {
 
     expect(original.toString()).toBe("M0 0L10 0");
     expect(moved.toString()).toBe("M100 0L110 0");
+  });
+});
+
+describe("Path canvas adapters", () => {
+  const makeContext = () => {
+    const calls: unknown[][] = [];
+    const ctx = {
+      beginPath: () => calls.push(["beginPath"]),
+      moveTo: (x: number, y: number) => calls.push(["moveTo", x, y]),
+      lineTo: (x: number, y: number) => calls.push(["lineTo", x, y]),
+      quadraticCurveTo: (cpx: number, cpy: number, x: number, y: number) =>
+        calls.push(["quadraticCurveTo", cpx, cpy, x, y]),
+      bezierCurveTo: (
+        a: number,
+        b: number,
+        c: number,
+        d: number,
+        x: number,
+        y: number
+      ) => calls.push(["bezierCurveTo", a, b, c, d, x, y]),
+      ellipse: (
+        x: number,
+        y: number,
+        rx: number,
+        ry: number,
+        rotation: number,
+        start: number,
+        end: number,
+        ccw: boolean
+      ) => calls.push(["ellipse", x, y, rx, ry, rotation, start, end, ccw]),
+      closePath: () => calls.push(["closePath"]),
+    };
+    return { calls, ctx };
+  };
+
+  test("toCanvas executes every command in order", () => {
+    const { calls, ctx } = makeContext();
+    const path = new Path()
+      .M(10, 10)
+      .L(20, 20)
+      .Q(30, 0, 40, 40)
+      .C(50, 50, 60, 50, 70, 40)
+      .Z();
+
+    expect(path.toCanvas(ctx)).toBe(path);
+    expect(calls).toEqual([
+      ["beginPath"],
+      ["moveTo", 10, 10],
+      ["lineTo", 20, 20],
+      ["quadraticCurveTo", 30, 0, 40, 40],
+      ["bezierCurveTo", 50, 50, 60, 50, 70, 40],
+      ["closePath"],
+    ]);
+  });
+
+  test("toCanvas honors beginPath: false", () => {
+    const { calls, ctx } = makeContext();
+    new Path().M(0, 0).L(1, 1).toCanvas(ctx, { beginPath: false });
+
+    expect(calls).toEqual([
+      ["moveTo", 0, 0],
+      ["lineTo", 1, 1],
+    ]);
+  });
+
+  test("toCanvas converts elliptical arcs to ctx.ellipse", () => {
+    const { calls, ctx } = makeContext();
+    new Path().M(0, 0).A(50, 50, 0, 0, 1, 100, 0).toCanvas(ctx);
+
+    const arc = calls[2];
+    expect(arc[0]).toBe("ellipse");
+    expect(arc[1]).toBeCloseTo(50, 9);
+    expect(arc[2]).toBeCloseTo(0, 9);
+    expect(arc[6]).toBeCloseTo(Math.PI, 9);
+    expect(arc[7]).toBeCloseTo(Math.PI * 2, 9);
+    expect(arc[8]).toBe(false);
+  });
+
+  test("toCanvas leaves the path unchanged", () => {
+    const { ctx } = makeContext();
+    const path = new Path().circle(100, 50, 50);
+    const before = path.toString();
+
+    path.toCanvas(ctx);
+
+    expect(path.toString()).toBe(before);
+    expect(path.getTotalLength()).toBeCloseTo(Math.PI * 100, 6);
+  });
+
+  test("toCanvas draws nothing for an empty path", () => {
+    const { calls, ctx } = makeContext();
+
+    expect(new Path().toCanvas(ctx)).toBeInstanceOf(Path);
+    expect(calls).toEqual([]);
+  });
+
+  test("toPath2D compiles the serialized path", () => {
+    class FakePath2D {
+      d: string;
+      constructor(d = "") {
+        this.d = d;
+      }
+    }
+
+    const compiled = new Path().M(0, 0).L(10, 10).toPath2D(FakePath2D);
+
+    expect(compiled).toBeInstanceOf(FakePath2D);
+    expect((compiled as FakePath2D).d).toBe("M0 0L10 10");
+  });
+
+  test("toPath2D handles an empty path", () => {
+    class FakePath2D {
+      d: string;
+      constructor(d = "") {
+        this.d = d;
+      }
+    }
+
+    const compiled = new Path().toPath2D(FakePath2D) as FakePath2D;
+    expect(compiled.d).toBe("");
+  });
+
+  test("toPath2D explains itself when no constructor exists", () => {
+    vi.stubGlobal("Path2D", undefined);
+    try {
+      expect(() => new Path().M(0, 0).toPath2D()).toThrow(/Path2D constructor/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("Path toElement environment safety", () => {
+  test("creates an element from the ambient document", () => {
+    const element = new Path().M(0, 0).L(10, 10).toElement({ stroke: "red" });
+
+    expect(element.getAttribute("d")).toBe("M0 0L10 10");
+    expect(element.getAttribute("stroke")).toBe("red");
+  });
+
+  test("throws a descriptive error when document is missing", () => {
+    vi.stubGlobal("document", undefined);
+    try {
+      expect(() => new Path().M(0, 0).toElement()).toThrow(/document/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("uses an injected document implementation", () => {
+    const created: Array<{ ns: string; name: string }> = [];
+    const attributes: Record<string, string> = {};
+    const documentLike = {
+      createElementNS(ns: string, name: string) {
+        created.push({ ns, name });
+        return {
+          setAttribute(key: string, value: string) {
+            attributes[key] = value;
+          },
+        };
+      },
+    };
+
+    new Path()
+      .M(1, 2)
+      .toElement({ fill: "blue" }, { document: documentLike });
+
+    expect(created).toEqual([
+      { ns: "http://www.w3.org/2000/svg", name: "path" },
+    ]);
+    expect(attributes).toEqual({ fill: "blue", d: "M1 2" });
+  });
+});
+
+describe("Path toDescriptor", () => {
+  test("returns a serializable snapshot", () => {
+    const path = new Path().M(0, 0).L(10, 0).L(10, 10);
+
+    const descriptor = path.toDescriptor({ stroke: "black" });
+
+    expect(descriptor.d).toBe("M0 0L10 0L10 10");
+    expect(descriptor.attributes).toEqual({ stroke: "black" });
+    expect(descriptor.length).toBe(20);
+    expect(descriptor.bbox).toEqual({
+      minX: 0,
+      minY: 0,
+      maxX: 10,
+      maxY: 10,
+      width: 10,
+      height: 10,
+    });
+    expect(descriptor.segments).toHaveLength(3);
+    expect(JSON.parse(JSON.stringify(descriptor))).toEqual(descriptor);
+  });
+
+  test("describes an empty path without throwing", () => {
+    const descriptor = new Path().toDescriptor();
+
+    expect(descriptor.d).toBe("");
+    expect(descriptor.attributes).toEqual({});
+    expect(descriptor.segments).toEqual([]);
+    expect(descriptor.length).toBe(0);
+    expect(descriptor.bbox.width).toBe(0);
+  });
+
+  test("hands back detached segment clones", () => {
+    const path = new Path().M(0, 0).L(10, 0);
+    const descriptor = path.toDescriptor();
+
+    (descriptor.segments[1].end as { x: number }).x = 999;
+
+    expect(path.toString()).toBe("M0 0L10 0");
+    expect(path.getBBox().maxX).toBe(10);
   });
 });

@@ -3,6 +3,7 @@
 import { describe, it, expect } from "vitest";
 import {
   applyMatrixToPoint,
+  arcToCanvasCenter,
   buildLengthIndex,
   cloneSegments,
   computeBoundingBox,
@@ -12,11 +13,13 @@ import {
   multiplyMatrices,
   partitionSubpaths,
   pointAtLength,
+  renderSegmentsToCanvas,
   reverseSegments,
   segmentsToAbsoluteCommands,
   segmentsToRelativeCommands,
   tangentAtLength,
   transformSegments,
+  type CanvasPathSink,
   type Matrix,
   type PathSegment,
 } from "./geometry";
@@ -972,5 +975,210 @@ describe("transformSegments", () => {
 
     expect(rotated[0].cmd).toBe("S");
     expect(rotated[1].cmd).toBe("T");
+  });
+});
+
+describe("canvas arc parameterization", () => {
+  const arcOf = (builder: Builder): Extract<PathSegment, { type: "arc" }> =>
+    builder.segments[builder.segments.length - 1] as Extract<
+      PathSegment,
+      { type: "arc" }
+    >;
+
+  const pointOnEllipse = (
+    arc: NonNullable<ReturnType<typeof arcToCanvasCenter>>,
+    angle: number
+  ): { x: number; y: number } => {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const cosPhi = Math.cos(arc.rotation);
+    const sinPhi = Math.sin(arc.rotation);
+    return {
+      x: arc.cx + arc.rx * cos * cosPhi - arc.ry * sin * sinPhi,
+      y: arc.cy + arc.rx * cos * sinPhi + arc.ry * sin * cosPhi,
+    };
+  };
+
+  it("maps a sweep arc onto a centered circle", () => {
+    const arc = arcToCanvasCenter(
+      arcOf(build().move(0, 0).arc(50, 50, 0, 0, 1, 100, 0))
+    )!;
+
+    expect(arc.cx).toBeCloseTo(50, 9);
+    expect(arc.cy).toBeCloseTo(0, 9);
+    expect(arc.rx).toBeCloseTo(50, 9);
+    expect(arc.ry).toBeCloseTo(50, 9);
+    expect(arc.startAngle).toBeCloseTo(Math.PI, 9);
+    expect(arc.endAngle).toBeCloseTo(Math.PI * 2, 9);
+    expect(arc.counterclockwise).toBe(false);
+  });
+
+  it("reverses direction when the sweep flag is clear", () => {
+    const arc = arcToCanvasCenter(
+      arcOf(build().move(0, 0).arc(50, 50, 0, 0, 0, 100, 0))
+    )!;
+
+    expect(arc.counterclockwise).toBe(true);
+    expect(arc.endAngle).toBeLessThan(arc.startAngle);
+    expect(arc.endAngle).toBeCloseTo(0, 9);
+  });
+
+  it("reconstructs rotated ellipse endpoints and honors the large-arc flag", () => {
+    const segment = arcOf(build().move(15, 25).arc(60, 30, 15, 1, 1, 95, 65));
+    const arc = arcToCanvasCenter(segment)!;
+
+    expect(Math.abs(arc.endAngle - arc.startAngle)).toBeGreaterThan(Math.PI);
+    expect(arc.rotation).toBeCloseTo((15 * Math.PI) / 180, 12);
+
+    const from = pointOnEllipse(arc, arc.startAngle);
+    expect(from.x).toBeCloseTo(segment.start.x, 6);
+    expect(from.y).toBeCloseTo(segment.start.y, 6);
+
+    const to = pointOnEllipse(arc, arc.endAngle);
+    expect(to.x).toBeCloseTo(segment.end.x, 6);
+    expect(to.y).toBeCloseTo(segment.end.y, 6);
+  });
+
+  it("scales radii up when they cannot span the chord", () => {
+    const segment = arcOf(build().move(0, 0).arc(10, 10, 0, 0, 1, 100, 0));
+    const arc = arcToCanvasCenter(segment)!;
+
+    expect(arc.rx).toBeCloseTo(50, 9);
+    expect(arc.ry).toBeCloseTo(50, 9);
+
+    const from = pointOnEllipse(arc, arc.startAngle);
+    expect(from.x).toBeCloseTo(0, 6);
+    expect(from.y).toBeCloseTo(0, 6);
+  });
+
+  it("returns null for degenerate arcs so callers can fall back to a line", () => {
+    expect(
+      arcToCanvasCenter(arcOf(build().move(0, 0).arc(0, 10, 0, 0, 1, 10, 10)))
+    ).toBeNull();
+    expect(
+      arcToCanvasCenter(arcOf(build().move(5, 5).arc(10, 10, 0, 0, 1, 5, 5)))
+    ).toBeNull();
+  });
+});
+
+describe("renderSegmentsToCanvas", () => {
+  const makeSink = (options: { ellipse?: boolean } = {}) => {
+    const calls: unknown[][] = [];
+    const sink = {
+      calls,
+      beginPath() {
+        calls.push(["beginPath"]);
+      },
+      moveTo(x: number, y: number) {
+        calls.push(["moveTo", x, y]);
+      },
+      lineTo(x: number, y: number) {
+        calls.push(["lineTo", x, y]);
+      },
+      quadraticCurveTo(cpx: number, cpy: number, x: number, y: number) {
+        calls.push(["quadraticCurveTo", cpx, cpy, x, y]);
+      },
+      bezierCurveTo(
+        a: number,
+        b: number,
+        c: number,
+        d: number,
+        x: number,
+        y: number
+      ) {
+        calls.push(["bezierCurveTo", a, b, c, d, x, y]);
+      },
+      closePath() {
+        calls.push(["closePath"]);
+      },
+    } as CanvasPathSink & { calls: unknown[][] };
+
+    if (options.ellipse !== false) {
+      sink.ellipse = (x, y, rx, ry, rotation, start, end, ccw) =>
+        calls.push(["ellipse", x, y, rx, ry, rotation, start, end, ccw]);
+    }
+    sink.arc = (x, y, radius, start, end, ccw) =>
+      calls.push(["arc", x, y, radius, start, end, ccw]);
+
+    return sink;
+  };
+
+  it("dispatches commands in order and lifts the pen between subpaths", () => {
+    const sink = makeSink();
+    renderSegmentsToCanvas(
+      build()
+        .move(10, 10)
+        .line(20, 20)
+        .quad(30, 0, 40, 40)
+        .cubic(50, 50, 60, 50, 70, 40)
+        .close()
+        .move(1, 1).segments,
+      sink
+    );
+
+    expect(sink.calls).toEqual([
+      ["beginPath"],
+      ["moveTo", 10, 10],
+      ["lineTo", 20, 20],
+      ["quadraticCurveTo", 30, 0, 40, 40],
+      ["bezierCurveTo", 50, 50, 60, 50, 70, 40],
+      ["closePath"],
+      ["moveTo", 1, 1],
+    ]);
+  });
+
+  it("skips beginPath when disabled and draws nothing for an empty path", () => {
+    const sink = makeSink();
+    renderSegmentsToCanvas(build().move(0, 0).line(1, 1).segments, sink, {
+      beginPath: false,
+    });
+    expect(sink.calls).toEqual([
+      ["moveTo", 0, 0],
+      ["lineTo", 1, 1],
+    ]);
+
+    const empty = makeSink();
+    renderSegmentsToCanvas([], empty);
+    expect(empty.calls).toEqual([]);
+  });
+
+  it("draws arcs through ellipse with center parameters", () => {
+    const sink = makeSink();
+    renderSegmentsToCanvas(
+      build().move(0, 0).arc(50, 50, 0, 0, 1, 100, 0).segments,
+      sink
+    );
+
+    const call = sink.calls[2];
+    expect(call[0]).toBe("ellipse");
+    expect(call[1]).toBeCloseTo(50, 9);
+    expect(call[2]).toBeCloseTo(0, 9);
+    expect(call[3]).toBeCloseTo(50, 9);
+    expect(call[4]).toBeCloseTo(50, 9);
+    expect(call[5]).toBeCloseTo(0, 12);
+    expect(call[6]).toBeCloseTo(Math.PI, 9);
+    expect(call[7]).toBeCloseTo(Math.PI * 2, 9);
+    expect(call[8]).toBe(false);
+  });
+
+  it("falls back to arc for circular arcs without ellipse support", () => {
+    const sink = makeSink({ ellipse: false });
+    renderSegmentsToCanvas(
+      build().move(0, 0).arc(50, 50, 0, 0, 1, 100, 0).segments,
+      sink
+    );
+
+    expect(sink.calls[2][0]).toBe("arc");
+    expect(sink.calls[2][3]).toBeCloseTo(50, 9);
+  });
+
+  it("falls back to a line when an arc is degenerate", () => {
+    const sink = makeSink();
+    renderSegmentsToCanvas(
+      build().move(0, 0).arc(0, 10, 0, 0, 1, 10, 10).segments,
+      sink
+    );
+
+    expect(sink.calls[2]).toEqual(["lineTo", 10, 10]);
   });
 });

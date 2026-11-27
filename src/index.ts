@@ -9,19 +9,25 @@ import {
   createTranslationMatrix,
   normalizePoint,
   pointAtLength,
+  renderSegmentsToCanvas,
   reverseSegments,
   segmentsToAbsoluteCommands,
   segmentsToRelativeCommands,
   tangentAtLength,
   transformSegments,
   type BoundingBox,
+  type CanvasPathSink,
+  type DocumentLike,
   type LengthIndex,
   type Matrix,
+  type PathDescriptor,
   type PathSegment,
   type Point,
   type SegmentType,
   type Subpath,
   type Tangent,
+  type ToCanvasOptions,
+  type ToElementOptions,
 } from "./utils/geometry";
 
 /**
@@ -998,28 +1004,100 @@ export default class Path {
     return mapped;
   };
 
+  // ============================================================================
+  // OUTPUT ADAPTERS
+  // ============================================================================
+
   /**
-   * Create an SVG path element from the current path
+   * Replay the path onto an HTML5 Canvas 2D context or any compatible sink.
    *
-   * Generates a DOM SVG path element with all the accumulated path data
-   * and attributes. This is useful for programmatically creating SVG elements
-   * that can be inserted into the DOM.
+   * The path itself is untouched, so the same instance can keep drawing to SVG,
+   * Canvas and `Path2D` targets. Arcs are converted from SVG endpoint
+   * parameters to canvas center parameters on the way.
    *
-   * @param {Record<string, any>} attributes - Additional attributes to apply to the element
+   * @param {CanvasPathSink} ctx - Canvas 2D context, Path2D or compatible sink
+   * @param {ToCanvasOptions} [options] - Set `beginPath: false` to draw onto the current subpath
+   * @returns {Path} This instance for chaining
+   */
+  toCanvas = (ctx: CanvasPathSink, options: ToCanvasOptions = {}): Path => {
+    renderSegmentsToCanvas(this.segments, ctx, options);
+    return this;
+  };
+
+  /**
+   * Compile the path into a native `Path2D` object.
+   *
+   * Falls back to the global `Path2D` when one exists; pass a constructor in
+   * environments that do not expose it.
+   *
+   * @param {any} [Path2DConstructor] - Custom Path2D constructor
+   * @returns {any} Initialized Path2D instance
+   */
+  toPath2D = (Path2DConstructor?: any): any => {
+    const ctor =
+      Path2DConstructor ??
+      (typeof Path2D !== "undefined" ? Path2D : undefined);
+    if (typeof ctor !== "function") {
+      throw new Error(
+        "Path.toPath2D() requires a Path2D constructor. Pass one explicitly with toPath2D(Path2D), or use toCanvas() / toString() instead."
+      );
+    }
+    return this.pathData.length === 0 ? new ctor() : new ctor(this.toString());
+  };
+
+  /** Resolve the document used for element creation, or explain the gap */
+  private resolveDocument = (options: ToElementOptions): DocumentLike => {
+    if (options.document) return options.document;
+    if (typeof document !== "undefined" && document) return document;
+    throw new Error(
+      "Path.toElement() requires a DOM document, which is not available in this environment. " +
+        "Pass one explicitly with toElement(attributes, { document }) or use toString() / toDescriptor() instead."
+    );
+  };
+
+  /**
+   * Create an SVG path element from the current path.
+   *
+   * Uses the ambient document when one exists, and accepts an explicit document
+   * so server rendering, JSDOM and tests never hit an unguarded `document`
+   * reference.
+   *
+   * @param {Record<string, unknown>} attributes - Additional attributes to apply to the element
+   * @param {ToElementOptions} [options] - Custom document implementation
    * @returns {SVGPathElement} SVG path element
    */
-  toElement = (attributes = {}) => {
+  toElement = (
+    attributes: Record<string, unknown> = {},
+    options: ToElementOptions = {}
+  ) => {
+    const doc = this.resolveDocument(options);
     const addAttributes = { ...attributes };
-    const el = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    const el = doc.createElementNS("http://www.w3.org/2000/svg", "path");
     Object.keys(addAttributes).forEach((key) => {
-      el.setAttribute(
-        key,
-        String((addAttributes as Record<string, unknown>)[key])
-      );
+      el.setAttribute(key, String(addAttributes[key]));
     });
     el.setAttribute("d", this.toString());
     return el;
   };
+
+  /**
+   * Export a plain, JSON-serializable descriptor of the path.
+   *
+   * React Native, Flutter, Three.js and wire protocols can traverse the
+   * segment records directly; no DOM, parsing or library internals needed.
+   *
+   * @param {Record<string, unknown>} attributes - Attributes to bundle with the geometry
+   * @returns {PathDescriptor} Serializable descriptor with `d`, attributes, bbox, length and segments
+   */
+  toDescriptor = (
+    attributes: Record<string, unknown> = {}
+  ): PathDescriptor => ({
+    d: this.toString(),
+    attributes: { ...attributes },
+    bbox: this.getBBox(),
+    length: this.getTotalLength(),
+    segments: cloneSegments(this.segments),
+  });
 
   // ============================================================================
   // BASIC SHAPE METHODS
@@ -1774,10 +1852,15 @@ export default class Path {
 
 export type {
   BoundingBox,
+  CanvasPathSink,
+  DocumentLike,
   Matrix,
+  PathDescriptor,
   PathSegment,
   Point,
   SegmentType,
   Subpath,
   Tangent,
+  ToCanvasOptions,
+  ToElementOptions,
 };
