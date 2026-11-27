@@ -4,14 +4,19 @@ import {
   buildLengthIndex,
   cloneSegments,
   computeBoundingBox,
+  createRotationMatrix,
+  createScaleMatrix,
+  createTranslationMatrix,
   normalizePoint,
   pointAtLength,
   reverseSegments,
   segmentsToAbsoluteCommands,
   segmentsToRelativeCommands,
   tangentAtLength,
+  transformSegments,
   type BoundingBox,
   type LengthIndex,
+  type Matrix,
   type PathSegment,
   type Point,
   type SegmentType,
@@ -763,6 +768,97 @@ export default class Path {
    */
   toRelative = (): Path => {
     this.pathData = segmentsToRelativeCommands(this.segments);
+    return this;
+  };
+
+  // ============================================================================
+  // GEOMETRIC TRANSFORMATIONS
+  // ============================================================================
+
+  /**
+   * Shift every coordinate, control point and the pen by `(dx, dy)`.
+   *
+   * Baked into the geometry rather than wrapped in an SVG group, so the path
+   * stays a single flat `d` string.
+   *
+   * @param {number} dx - Horizontal displacement
+   * @param {number} dy - Vertical displacement
+   * @returns {Path} This instance
+   */
+  translate = (dx: number, dy: number): Path =>
+    this.applyTransform(createTranslationMatrix(dx, dy));
+
+  /**
+   * Scale every coordinate by `sx` and `sy`, anchored at `(originX, originY)`.
+   *
+   * Omitting `sy` scales uniformly and omitting the pivot scales around the
+   * origin. Negative factors mirror the geometry, and elliptical arcs invert
+   * their sweep flag so they keep their curvature.
+   *
+   * @param {number} sx - Horizontal scale factor
+   * @param {number} [sy=sx] - Vertical scale factor
+   * @param {number} [originX=0] - Horizontal pivot
+   * @param {number} [originY=0] - Vertical pivot
+   * @returns {Path} This instance
+   */
+  scale = (
+    sx: number,
+    sy: number = sx,
+    originX = 0,
+    originY = 0
+  ): Path => this.applyTransform(createScaleMatrix(sx, sy, originX, originY));
+
+  /**
+   * Rotate every coordinate clockwise by `degrees` around a pivot.
+   *
+   * Positive Y points down in screen space, so `rotate(90)` maps `(100, 0)`
+   * onto `(0, 100)`. Arc ellipse angles rotate with the geometry.
+   *
+   * @param {number} degrees - Angle of rotation in degrees
+   * @param {number} [originX=0] - Horizontal pivot
+   * @param {number} [originY=0] - Vertical pivot
+   * @returns {Path} This instance
+   */
+  rotate = (degrees: number, originX = 0, originY = 0): Path =>
+    this.applyTransform(createRotationMatrix(degrees, originX, originY));
+
+  /**
+   * Apply an arbitrary 2D affine matrix, either spread or as a six-tuple.
+   *
+   * Uses the same `[a, b, c, d, e, f]` convention as CSS `matrix()` and canvas
+   * `setTransform()`, so shear, skew and non-uniform projections all work.
+   *
+   * @param {number|Matrix} a - Matrix `a` component, or the whole six-tuple
+   * @param {number} [b=0] - Matrix `b` component
+   * @param {number} [c=0] - Matrix `c` component
+   * @param {number} [d=1] - Matrix `d` component
+   * @param {number} [e=0] - Matrix `e` component
+   * @param {number} [f=0] - Matrix `f` component
+   * @returns {Path} This instance
+   */
+  transform = (
+    a: number | Matrix,
+    b = 0,
+    c = 0,
+    d = 1,
+    e = 0,
+    f = 0
+  ): Path => {
+    const matrix: Matrix =
+      typeof a === "number"
+        ? [a, b, c, d, e, f]
+        : [a[0], a[1], a[2], a[3], a[4], a[5]];
+    return this.applyTransform(matrix);
+  };
+
+  /** Bake a matrix into the segments, then resync path data and metrics */
+  private applyTransform = (matrix: Matrix): Path => {
+    if (this.segments.length === 0) return this;
+
+    this.segments = transformSegments(this.segments, matrix);
+    this.pathData = segmentsToAbsoluteCommands(this.segments);
+    this.lengthIndexCache = null;
+    this.rebuildStateFromSegments();
     return this;
   };
 
@@ -1678,6 +1774,7 @@ export default class Path {
 
 export type {
   BoundingBox,
+  Matrix,
   PathSegment,
   Point,
   SegmentType,

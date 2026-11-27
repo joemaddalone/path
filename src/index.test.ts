@@ -735,3 +735,289 @@ describe("Path coordinate normalization", () => {
     expect(path.toRelative().toString()).toBe("");
   });
 });
+
+describe("Path translation & scaling", () => {
+  test("translate shifts coordinates, pen and bounds", () => {
+    const path = new Path().M(0, 0).L(50, 50).translate(100, 50);
+
+    expect(path.toString()).toBe("M100 50L150 100");
+    expect(path.currentPoint).toEqual({ x: 150, y: 100 });
+    expect(path.startPoint).toEqual({ x: 100, y: 50 });
+    expect(path.getBBox()).toEqual({
+      minX: 100,
+      minY: 50,
+      maxX: 150,
+      maxY: 100,
+      width: 50,
+      height: 50,
+    });
+  });
+
+  test("translate keeps a closed contour anchored", () => {
+    const path = new Path().M(0, 0).L(10, 0).close().translate(5, 5);
+
+    expect(path.currentPoint).toEqual({ x: 5, y: 5 });
+    expect(path.toString()).toBe("M5 5L15 5Z");
+  });
+
+  test("transformations return the instance for chaining", () => {
+    const path = new Path().M(0, 0).L(1, 1);
+
+    expect(path.translate(1, 1)).toBe(path);
+    expect(path.scale(2)).toBe(path);
+    expect(path.rotate(45)).toBe(path);
+    expect(path.transform(1, 0, 0, 1, 0, 0)).toBe(path);
+  });
+
+  test("transformations on an empty path are no-ops", () => {
+    const path = new Path();
+
+    expect(path.translate(10, 10)).toBe(path);
+    expect(path.scale(2)).toBe(path);
+    expect(path.rotate(45)).toBe(path);
+    expect(path.transform([1, 0, 0, 1, 5, 5])).toBe(path);
+    expect(path.toString()).toBe("");
+    expect(path.currentPoint).toEqual({ x: 0, y: 0 });
+  });
+
+  test("uniform scale doubles the bounding box", () => {
+    const path = new Path().M(0, 0).L(100, 0).L(100, 100).close();
+
+    path.scale(2);
+
+    expect(path.getBBox()).toEqual({
+      minX: 0,
+      minY: 0,
+      maxX: 200,
+      maxY: 200,
+      width: 200,
+      height: 200,
+    });
+    expect(path.toString()).toBe("M0 0L200 0L200 200Z");
+  });
+
+  test("scale anchors at the given pivot", () => {
+    const path = new Path().M(0, 0).L(100, 0).L(100, 100).close();
+
+    path.scale(2, 2, 50, 50);
+
+    expect(path.getBBox()).toEqual({
+      minX: -50,
+      minY: -50,
+      maxX: 150,
+      maxY: 150,
+      width: 200,
+      height: 200,
+    });
+  });
+
+  test("top-left corner stays put when the pivot matches it", () => {
+    const path = new Path().M(10, 10).L(110, 10).L(110, 60).close();
+
+    path.scale(3, 3, 10, 10);
+
+    expect(path.currentPoint).toEqual({ x: 10, y: 10 });
+    expect(path.getBBox().maxX).toBeCloseTo(310, 9);
+    expect(path.getBBox().maxY).toBeCloseTo(160, 9);
+  });
+
+  test("negative scale mirrors and inverts the arc sweep flag", () => {
+    const path = new Path().M(0, 0).A(60, 30, 15, 0, 1, 80, 30);
+    const before = path.getBBox();
+    const length = path.getTotalLength();
+
+    path.scale(-1, 1);
+
+    const mirror = path.getBBox();
+    expect(mirror.minX).toBeCloseTo(-before.maxX, 7);
+    expect(mirror.maxX).toBeCloseTo(-before.minX, 7);
+    expect(mirror.minY).toBeCloseTo(before.minY, 7);
+    expect(mirror.maxY).toBeCloseTo(before.maxY, 7);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+    expect(path.toCommands()[1][5]).toBe(0);
+    expect(path.toString()).toBe("M0 0A60 30 165 0 0 -80 30");
+  });
+
+  test("mirroring twice restores the geometry", () => {
+    const path = new Path().M(0, 0).A(60, 30, 15, 0, 1, 80, 30);
+    const original = path.toString();
+
+    path.scale(-1, 1).scale(-1, 1);
+
+    expect(path.toString()).toBe(original);
+    expect(path.toCommands()[1][5]).toBe(1);
+  });
+
+  test("zero scale collapses onto the pivot without NaN", () => {
+    const path = new Path().M(0, 0).L(100, 100).scale(0, 0, 10, 20);
+
+    expect(path.toString()).toBe("M10 20L10 20");
+    expect(path.getBBox()).toEqual({
+      minX: 10,
+      minY: 20,
+      maxX: 10,
+      maxY: 20,
+      width: 0,
+      height: 0,
+    });
+  });
+});
+
+describe("Path rotation", () => {
+  test("rotates a horizontal line clockwise by 90 degrees", () => {
+    const path = new Path().M(0, 0).L(100, 0).rotate(90);
+
+    expect(path.toString()).toBe("M0 0L0 100");
+    expect(path.currentPoint).toEqual({ x: 0, y: 100 });
+  });
+
+  test("rotates around a pivot without moving its centroid", () => {
+    const path = new Path().M(0, 50).L(100, 50).L(100, 150).close();
+    const before = path.getBBox();
+
+    path.rotate(45, 50, 100);
+
+    // The 45° hypotenuse becomes axis-aligned, so the box trades width for height.
+    const after = path.getBBox();
+    expect(after.width).toBeCloseTo(before.width / Math.SQRT2, 6);
+    expect(after.height).toBeCloseTo(before.width * Math.SQRT2, 6);
+    expect(path.getTotalLength()).toBeCloseTo(
+      new Path().M(0, 50).L(100, 50).L(100, 150).close().getTotalLength(),
+      6,
+    );
+  });
+
+  test("chained rotations equal a single rotation", () => {
+    const chained = new Path().M(10, 0).L(50, 30).rotate(30).rotate(60);
+    const single = new Path().M(10, 0).L(50, 30).rotate(90);
+
+    expect(chained.currentPoint.x).toBeCloseTo(single.currentPoint.x, 6);
+    expect(chained.currentPoint.y).toBeCloseTo(single.currentPoint.y, 6);
+    expect(chained.startPoint.x).toBeCloseTo(single.startPoint.x, 6);
+  });
+
+  test("rotates an arc ellipse with its geometry", () => {
+    const path = new Path().M(0, 0).A(40, 20, 10, 0, 1, 80, 30);
+    const length = path.getTotalLength();
+
+    path.rotate(30);
+
+    expect(path.toCommands()[1][3]).toBeCloseTo(40, 6);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+
+    const arc = new Path().M(0, 0).A(40, 20, 10, 0, 1, 80, 30).rotate(30);
+    expect(arc.toCommands()[1]).toEqual(["A", 40, 20, 40, 0, 1, expect.any(Number), expect.any(Number)]);
+  });
+
+  test("a full turn returns the path to its starting values", () => {
+    const path = new Path().M(10, 20).L(40, 50).rotate(360);
+
+    expect(path.currentPoint).toEqual({ x: 40, y: 50 });
+    expect(path.startPoint).toEqual({ x: 10, y: 20 });
+  });
+});
+
+describe("Path affine transform", () => {
+  test("accepts a matrix tuple", () => {
+    const spread = new Path().M(0, 0).L(10, 10).transform(1, 0, 0, 1, 5, 7);
+    const tuple = new Path().M(0, 0).L(10, 10).transform([1, 0, 0, 1, 5, 7]);
+
+    expect(tuple.toString()).toBe(spread.toString());
+    expect(tuple.toString()).toBe("M5 7L15 17");
+  });
+
+  test("a translation matrix matches translate()", () => {
+    const translated = new Path().M(3, 4).L(30, 40).translate(12, -8);
+    const matrix = new Path().M(3, 4).L(30, 40).transform([1, 0, 0, 1, 12, -8]);
+
+    expect(matrix.toString()).toBe(translated.toString());
+  });
+
+  test("shears vertices and Bezier control points", () => {
+    const path = new Path()
+      .M(0, 0)
+      .L(10, 0)
+      .Q(10, 10, 20, 0)
+      .transform(1, 0, 0.5, 1, 0, 0);
+
+    expect(path.toString()).toBe("M0 0L10 0Q15 10 20 0");
+    expect(path.getBBox().maxX).toBeCloseTo(20, 9);
+  });
+
+  test("transforms every command kind without syntax degradation", () => {
+    const path = new Path()
+      .M(10, 10)
+      .L(20, 20)
+      .H(30)
+      .V(40)
+      .Q(45, 45, 50, 40)
+      .T(60, 40)
+      .C(70, 50, 80, 50, 90, 40)
+      .S(100, 30, 110, 40)
+      .A(20, 10, 30, 0, 1, 120, 40)
+      .close()
+      .rotate(33);
+
+    const commands = path.toCommands();
+    expect(commands).toHaveLength(10);
+    for (const [letter, ...args] of commands) {
+      expect(typeof letter).toBe("string");
+      for (const arg of args) {
+        expect(Number.isFinite(arg)).toBe(true);
+      }
+    }
+  });
+
+  test("a transform followed by its inverse restores the geometry", () => {
+    const path = new Path()
+      .M(10, 10)
+      .L(110, 40)
+      .A(30, 20, 20, 0, 1, 160, 40);
+    const before = path.getBBox();
+    const length = path.getTotalLength();
+
+    path.translate(50, 50).translate(-50, -50);
+    path.rotate(45).rotate(-45);
+
+    expect(path.getBBox().minX).toBeCloseTo(before.minX, 8);
+    expect(path.getBBox().minY).toBeCloseTo(before.minY, 8);
+    expect(path.getBBox().maxX).toBeCloseTo(before.maxX, 8);
+    expect(path.getBBox().maxY).toBeCloseTo(before.maxY, 8);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+  });
+
+  test("transformations invalidate cached metrics", () => {
+    const path = new Path().M(0, 0).L(100, 0);
+
+    expect(path.getTotalLength()).toBe(100);
+    path.getBBox();
+
+    path.scale(2);
+    expect(path.getTotalLength()).toBe(200);
+
+    path.translate(10, 10);
+    expect(path.getTotalLength()).toBe(200);
+    expect(path.getPointAtLength(0)).toEqual({ x: 10, y: 10 });
+    expect(path.getBBox().minX).toBe(10);
+  });
+
+  test("rotation keeps the bounding box of a circle around its own center", () => {
+    const path = new Path().circle(100, 50, 50);
+    const before = path.getBBox();
+
+    path.rotate(37, 50, 50);
+
+    expect(path.getBBox().minX).toBeCloseTo(before.minX, 6);
+    expect(path.getBBox().minY).toBeCloseTo(before.minY, 6);
+    expect(path.getBBox().maxX).toBeCloseTo(before.maxX, 6);
+    expect(path.getBBox().maxY).toBeCloseTo(before.maxY, 6);
+  });
+
+  test("transform leaves the source of a clone untouched", () => {
+    const original = new Path().M(0, 0).L(10, 0);
+    const moved = original.clone().translate(100, 0);
+
+    expect(original.toString()).toBe("M0 0L10 0");
+    expect(moved.toString()).toBe("M100 0L110 0");
+  });
+});

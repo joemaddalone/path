@@ -240,6 +240,91 @@ path.toAbsolute().toString(); // M10 10L30 30V40H25
 path.toRelative().toString(); // M10 10l20 20v10h-5
 ```
 
+## Transformations
+
+Geometric transforms are baked straight into the coordinates, so a transformed
+path is still one flat `<path d="..." />`. No `<g transform="...">` wrapper, no
+nested DOM, and the result is ready for canvas drawing, icon export or merging
+several shapes into a single path.
+
+Every method mutates the path and returns it for chaining. Bounding boxes,
+lengths and tangents are recalculated afterwards, so `clone()` first if the
+original must stay untouched.
+
+### translate()
+
+Shifts every coordinate, control point and the pen.
+
+```js
+const path = new Path().M(0, 0).lineTo(50, 50).translate(100, 50);
+
+path.toString(); // M100 50L150 100
+path.currentPoint; // { x: 150, y: 100 }
+```
+
+### scale()
+
+`scale(sx, sy = sx, originX = 0, originY = 0)`. Omitting `sy` scales uniformly,
+omitting the pivot scales around the origin. Negative factors mirror the
+geometry, and elliptical arcs invert their sweep flag so they keep their
+curvature.
+
+```js
+new Path().M(0, 0).L(100, 0).L(100, 100).scale(2).toString(); // M0 0L200 0L200 200
+
+// Scale 1.5x in place around (100, 100)
+new Path().circle(40, 100, 100).scale(1.5, 1.5, 100, 100);
+
+// Mirror horizontally around x = 50
+new Path().triangle(30, 50, 50).scale(-1, 1, 50, 50);
+```
+
+### rotate()
+
+`rotate(degrees, originX = 0, originY = 0)` turns clockwise in screen space,
+where positive Y points down. Arc ellipses rotate with the geometry, so their
+`rotation` parameter advances by the same angle.
+
+```js
+new Path().M(0, 0).L(100, 0).rotate(90).toString(); // M0 0L0 100
+
+// Turn a square around its own center
+new Path().rect(50, 50, 50, 50).rotate(45, 50, 50);
+```
+
+### transform()
+
+`transform(a, b, c, d, e, f)` or `transform([a, b, c, d, e, f])` applies any 2D
+affine matrix, using the same six values as CSS `matrix(...)` and canvas
+`setTransform(...)`:
+
+```text
+| a  c  e |
+| b  d  f |
+| 0  0  1 |
+```
+
+```js
+// Shear: x' = x + 0.5y
+new Path().rect(100, 100, 0, 0).transform(1, 0, 0.5, 1, 0, 0);
+
+// The same matrix as a tuple: 2x scale plus a 50px translation
+new Path().circle(20, 0, 0).transform([2, 0, 0, 2, 50, 50]);
+```
+
+Transforms chain in the order they are called, which makes animated or
+responsive variants cheap to produce:
+
+```js
+const icon = new Path()
+  .star(40, 20, 5, 0, 0)
+  .rotate(18)
+  .scale(1.2)
+  .translate(200, 200);
+
+icon.getBBox(); // updated bounds, no DOM needed
+```
+
 ## Macros
 
 Macros are a way to save a common set of path steps for reuse.

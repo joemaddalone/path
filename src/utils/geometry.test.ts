@@ -2,15 +2,22 @@
 // Geometry metrics must work without a DOM; this suite runs in plain Node.
 import { describe, it, expect } from "vitest";
 import {
+  applyMatrixToPoint,
   buildLengthIndex,
   cloneSegments,
   computeBoundingBox,
+  createRotationMatrix,
+  createScaleMatrix,
+  createTranslationMatrix,
+  multiplyMatrices,
   partitionSubpaths,
   pointAtLength,
   reverseSegments,
   segmentsToAbsoluteCommands,
   segmentsToRelativeCommands,
   tangentAtLength,
+  transformSegments,
+  type Matrix,
   type PathSegment,
 } from "./geometry";
 
@@ -735,5 +742,235 @@ describe("segmentsToRelativeCommands", () => {
       "q10 20 20 0",
       "c10 5 20 -5 30 0",
     ]);
+  });
+});
+
+describe("affine matrix constructors", () => {
+  it("builds a translation matrix", () => {
+    expect(createTranslationMatrix(10, -5)).toEqual([1, 0, 0, 1, 10, -5]);
+  });
+
+  it("scales uniformly when sy is omitted", () => {
+    expect(createScaleMatrix(2)).toEqual([2, 0, 0, 2, 0, 0]);
+    expect(createScaleMatrix(2, 3)).toEqual([2, 0, 0, 3, 0, 0]);
+  });
+
+  it("keeps the pivot fixed while scaling", () => {
+    const matrix = createScaleMatrix(2, 2, 50, 50);
+
+    expect(applyMatrixToPoint(matrix, { x: 50, y: 50 })).toEqual({
+      x: 50,
+      y: 50,
+    });
+    expect(applyMatrixToPoint(matrix, { x: 0, y: 0 })).toEqual({
+      x: -50,
+      y: -50,
+    });
+  });
+
+  it("rotates clockwise in screen space", () => {
+    const point = applyMatrixToPoint(createRotationMatrix(90), {
+      x: 100,
+      y: 0,
+    });
+
+    expect(point.x).toBe(0);
+    expect(point.y).toBeCloseTo(100, 10);
+  });
+
+  it("keeps the pivot fixed while rotating", () => {
+    const point = applyMatrixToPoint(createRotationMatrix(37, 10, 20), {
+      x: 10,
+      y: 20,
+    });
+
+    expect(point.x).toBeCloseTo(10, 10);
+    expect(point.y).toBeCloseTo(20, 10);
+  });
+
+  it("composes matrices in application order", () => {
+    // `m2` runs first, so the point rotates and is then shifted.
+    const matrix = multiplyMatrices(
+      createTranslationMatrix(10, 0),
+      createRotationMatrix(90)
+    );
+    const point = applyMatrixToPoint(matrix, { x: 100, y: 0 });
+
+    expect(point.x).toBeCloseTo(10, 10);
+    expect(point.y).toBeCloseTo(100, 10);
+  });
+
+  it("never emits NaN for a degenerate matrix", () => {
+    expect(applyMatrixToPoint([NaN, 0, 0, 1, 0, 0], { x: 5, y: 5 })).toEqual({
+      x: 0,
+      y: 5,
+    });
+    expect(applyMatrixToPoint([0, 0, 0, 0, 0, 0], { x: 5, y: 5 })).toEqual({
+      x: 0,
+      y: 0,
+    });
+  });
+});
+
+describe("transformSegments", () => {
+  // Bounds of the transformed geometry, sampled from the untransformed path.
+  const sampledBounds = (segments: PathSegment[], matrix: Matrix) => {
+    const index = buildLengthIndex(segments);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    for (let i = 0; i <= 500; i++) {
+      const point = applyMatrixToPoint(
+        matrix,
+        pointAtLength(index, (index.total * i) / 500)
+      );
+      minX = Math.min(minX, point.x);
+      minY = Math.min(minY, point.y);
+      maxX = Math.max(maxX, point.x);
+      maxY = Math.max(maxY, point.y);
+    }
+
+    return { minX, minY, maxX, maxY };
+  };
+
+  const arc: PathSegment = {
+    type: "arc",
+    cmd: "A",
+    start: { x: 0, y: 0 },
+    end: { x: 100, y: 0 },
+    rx: 50,
+    ry: 20,
+    rotation: 0,
+    arc: 0,
+    sweep: 1,
+  };
+
+  it("moves lines, curves and closing edges together", () => {
+    const segments: PathSegment[] = [
+      { type: "move", cmd: "M", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "quad",
+        cmd: "Q",
+        start: { x: 0, y: 0 },
+        control: { x: 10, y: 10 },
+        end: { x: 20, y: 0 },
+      },
+      {
+        type: "cubic",
+        cmd: "C",
+        start: { x: 20, y: 0 },
+        control1: { x: 30, y: 10 },
+        control2: { x: 40, y: 10 },
+        end: { x: 50, y: 0 },
+      },
+      { type: "close", cmd: "Z", start: { x: 50, y: 0 }, end: { x: 0, y: 0 } },
+    ];
+
+    const moved = transformSegments(segments, createTranslationMatrix(5, 7));
+
+    expect(moved.map((segment) => segment.start)).toEqual([
+      { x: 5, y: 7 },
+      { x: 5, y: 7 },
+      { x: 25, y: 7 },
+      { x: 55, y: 7 },
+    ]);
+    expect(moved[1]).toMatchObject({
+      control: { x: 15, y: 17 },
+      end: { x: 25, y: 7 },
+    });
+    expect(moved[2]).toMatchObject({
+      control1: { x: 35, y: 17 },
+      control2: { x: 45, y: 17 },
+      end: { x: 55, y: 7 },
+    });
+    expect(moved[3]).toMatchObject({ end: { x: 5, y: 7 } });
+  });
+
+  it("keeps H and V only while their axis survives", () => {
+    const horizontal: PathSegment = {
+      type: "line",
+      cmd: "H",
+      start: { x: 0, y: 0 },
+      end: { x: 10, y: 0 },
+    };
+    const vertical: PathSegment = {
+      type: "line",
+      cmd: "V",
+      start: { x: 0, y: 0 },
+      end: { x: 0, y: 10 },
+    };
+
+    expect(transformSegments([horizontal], createTranslationMatrix(3, 4))[0]).toMatchObject({ cmd: "H" });
+    expect(transformSegments([horizontal], createScaleMatrix(2, 3))[0]).toMatchObject({ cmd: "H" });
+    expect(transformSegments([horizontal], createRotationMatrix(90))[0]).toMatchObject({ cmd: "L" });
+    expect(transformSegments([vertical], createTranslationMatrix(3, 4))[0]).toMatchObject({ cmd: "V" });
+    expect(transformSegments([vertical], createScaleMatrix(2, 3))[0]).toMatchObject({ cmd: "V" });
+    expect(transformSegments([vertical], createRotationMatrix(90))[0]).toMatchObject({ cmd: "L" });
+  });
+
+  it("scales and rotates an ellipse without reshaping it", () => {
+    const scaled = transformSegments([arc], createScaleMatrix(2, 3))[0];
+    expect(scaled).toMatchObject({ type: "arc", rx: 100, ry: 60, rotation: 0 });
+
+    const rotated = transformSegments([arc], createRotationMatrix(30))[0];
+    expect(rotated).toMatchObject({ type: "arc", rx: 50, ry: 20 });
+    if (rotated.type === "arc") {
+      expect(rotated.rotation).toBeCloseTo(30, 9);
+    }
+  });
+
+  it("inverts the sweep flag when the transform reflects", () => {
+    const mirrored = transformSegments([arc], createScaleMatrix(-1, 1))[0];
+
+    expect(mirrored).toMatchObject({ type: "arc", sweep: 0, rx: 50, ry: 20 });
+  });
+
+  it("recomputes the ellipse for a shear", () => {
+    const shear: Matrix = [1, 0, 0.5, 1, 0, 0];
+    const transformed = transformSegments([arc], shear);
+
+    expect(transformed[0].type).toBe("arc");
+    const bbox = computeBoundingBox(transformed);
+    const sampled = sampledBounds([arc], shear);
+
+    expect(Math.abs(bbox.minX - sampled.minX)).toBeLessThan(0.1);
+    expect(Math.abs(bbox.minY - sampled.minY)).toBeLessThan(0.1);
+    expect(Math.abs(bbox.maxX - sampled.maxX)).toBeLessThan(0.1);
+    expect(Math.abs(bbox.maxY - sampled.maxY)).toBeLessThan(0.1);
+  });
+
+  it("collapses an arc on a singular matrix into a line", () => {
+    const flattened = transformSegments([arc], createScaleMatrix(1, 0))[0];
+
+    expect(flattened.type).toBe("line");
+    expect(flattened.start).toEqual({ x: 0, y: 0 });
+    expect(flattened.end).toEqual({ x: 100, y: 0 });
+  });
+
+  it("preserves smooth commands, which stay smooth under an affine map", () => {
+    const smooth: PathSegment[] = [
+      {
+        type: "cubic",
+        cmd: "S",
+        start: { x: 0, y: 0 },
+        control1: { x: 10, y: 10 },
+        control2: { x: 20, y: 20 },
+        end: { x: 30, y: 0 },
+      },
+      {
+        type: "quad",
+        cmd: "T",
+        start: { x: 30, y: 0 },
+        control: { x: 40, y: -10 },
+        end: { x: 50, y: 0 },
+      },
+    ];
+
+    const rotated = transformSegments(smooth, createRotationMatrix(33));
+
+    expect(rotated[0].cmd).toBe("S");
+    expect(rotated[1].cmd).toBe("T");
   });
 });

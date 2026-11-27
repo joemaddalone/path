@@ -1035,3 +1035,295 @@ export const segmentsToAbsoluteCommands = (
 export const segmentsToRelativeCommands = (
   segments: PathSegment[]
 ): string[] => segments.map(relativeCommand);
+
+// ============================================================================
+// AFFINE TRANSFORMATIONS
+// ============================================================================
+
+/**
+ * 2D affine transformation matrix in SVG tuple form `[a, b, c, d, e, f]`.
+ *
+ * ```text
+ * | a  c  e |   | x |   | x' |
+ * | b  d  f | · | y | = | y' |
+ * | 0  0  1 |   | 1 |   | 1  |
+ * ```
+ *
+ * `x' = a·x + c·y + e` and `y' = b·x + d·y + f`, matching CSS `matrix()` and
+ * canvas `setTransform()`. A negative determinant `a·d - b·c` means the map
+ * contains a reflection.
+ */
+export type Matrix = [number, number, number, number, number, number];
+
+/** Decimals kept for matrix results; well below any rendering relevance. */
+const TRANSFORM_DECIMALS = 12;
+
+/** Convert degrees to radians. */
+const toRadians = (degrees: number): number => (degrees * Math.PI) / 180;
+
+/** Convert radians to degrees. */
+const toDegrees = (radians: number): number => (radians * 180) / Math.PI;
+
+/** Wrap an angle in degrees into [0, 360). */
+const normalizeDegrees = (degrees: number): number => {
+  const wrapped = degrees % 360;
+  return wrapped < 0 ? wrapped + 360 : wrapped;
+};
+
+/**
+ * Trim floating-point dust such as `29.999999999999996` back to `30`.
+ *
+ * Trigonometry never produces exact coefficients, so matrix results are floated
+ * to 12 decimals (at most 5e-13 user units of error) before they reach the
+ * segment model and the serialized path string.
+ */
+const snapTransformValue = (value: number): number => {
+  if (!Number.isFinite(value)) return value;
+  const snapped = Number(value.toFixed(TRANSFORM_DECIMALS));
+  return Object.is(snapped, -0) ? 0 : snapped;
+};
+
+/** Normalize `-0` to `0` so serialized and compared values stay clean. */
+const cleanZero = (value: number): number => (Object.is(value, -0) ? 0 : value);
+
+/** Translation matrix `[1, 0, 0, 1, dx, dy]`. */
+export const createTranslationMatrix = (dx: number, dy: number): Matrix => [
+  1, 0, 0, 1, dx, dy,
+];
+
+/** Scaling matrix anchored at `(originX, originY)`, defaulting to the origin. */
+export const createScaleMatrix = (
+  sx: number,
+  sy: number = sx,
+  originX = 0,
+  originY = 0
+): Matrix => [
+  sx,
+  0,
+  0,
+  sy,
+  cleanZero(originX * (1 - sx)),
+  cleanZero(originY * (1 - sy)),
+];
+
+/**
+ * Clockwise rotation matrix anchored at `(originX, originY)`.
+ *
+ * Positive Y points down in SVG screen space, so a 90° rotation maps
+ * `(100, 0)` onto `(0, 100)`.
+ */
+export const createRotationMatrix = (
+  degrees: number,
+  originX = 0,
+  originY = 0
+): Matrix => {
+  const radians = toRadians(degrees);
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  return [
+    cos,
+    sin,
+    -sin,
+    cos,
+    cleanZero(originX * (1 - cos) + originY * sin),
+    cleanZero(originY * (1 - cos) - originX * sin),
+  ];
+};
+
+/**
+ * Multiply two matrices, yielding the map that applies `m2` and then `m1`.
+ */
+export const multiplyMatrices = (m1: Matrix, m2: Matrix): Matrix => {
+  const [a1, b1, c1, d1, e1, f1] = m1;
+  const [a2, b2, c2, d2, e2, f2] = m2;
+  return [
+    a1 * a2 + c1 * b2,
+    b1 * a2 + d1 * b2,
+    a1 * c2 + c1 * d2,
+    b1 * c2 + d1 * d2,
+    a1 * e2 + c1 * f2 + e1,
+    b1 * e2 + d1 * f2 + f1,
+  ];
+};
+
+/** Map a point through a matrix, keeping coordinate dust out of the model. */
+export const applyMatrixToPoint = (matrix: Matrix, point: Point): Point => {
+  const [a, b, c, d, e, f] = matrix;
+  return normalizePoint({
+    x: snapTransformValue(a * point.x + c * point.y + e),
+    y: snapTransformValue(b * point.x + d * point.y + f),
+  });
+};
+
+/** Straight-line fallback for an arc that a transform flattens completely. */
+const collapsedArc = (start: Point, end: Point): LineSegment => ({
+  type: "line",
+  cmd: "L",
+  start,
+  end,
+});
+
+/**
+ * Bake an affine map into an elliptical arc.
+ *
+ * Affine maps send ellipses to ellipses, so the result stays a real arc instead
+ * of a polyline approximation. Conformal maps (similarities) only scale the
+ * radii and add their angle to `rotation`; shears and non-uniform scales need
+ * the eigen-decomposition of `A·Aᵀ` to recover the transformed ellipse. Maps
+ * with a negative determinant reverse orientation, which flips the sweep flag,
+ * while the large-arc flag survives because an affine map scales every
+ * eccentric angle by the same factor.
+ */
+const transformArc = (segment: ArcSegment, matrix: Matrix): PathSegment => {
+  const start = applyMatrixToPoint(matrix, segment.start);
+  const end = applyMatrixToPoint(matrix, segment.end);
+  const [a, b, c, d] = matrix;
+  const determinant = a * d - b * c;
+
+  const radiusX = Math.abs(segment.rx);
+  const radiusY = Math.abs(segment.ry);
+  if (
+    Math.abs(determinant) < EPSILON ||
+    radiusX < EPSILON ||
+    radiusY < EPSILON
+  ) {
+    return collapsedArc(start, end);
+  }
+
+  // Orientation is reversed exactly when the matrix reverses the plane.
+  const sweep: 0 | 1 =
+    determinant < 0 ? ((1 - segment.sweep) as 0 | 1) : segment.sweep;
+
+  const columnX = a * a + b * b;
+  const columnY = c * c + d * d;
+  const tolerance = 1e-9 * Math.max(columnX, columnY, 1);
+  const conformal =
+    Math.abs(columnX - columnY) <= tolerance &&
+    Math.abs(a * c + b * d) <= tolerance;
+
+  let rx: number;
+  let ry: number;
+  let rotation: number;
+
+  if (conformal) {
+    const uniform = Math.hypot(a, b);
+    rx = radiusX * uniform;
+    ry = radiusY * uniform;
+    const axis = toDegrees(Math.atan2(b, a));
+    // A reflection mirrors the axis angle to `axis - rotation` rather than
+    // adding to it, because it reverses the direction of every axis.
+    rotation = normalizeDegrees(
+      determinant > 0 ? segment.rotation + axis : axis - segment.rotation
+    );
+  } else {
+    const phi = toRadians(segment.rotation);
+    const cos = Math.cos(phi);
+    const sin = Math.sin(phi);
+
+    // Columns of `L · R(rotation) · diag(rx, ry)`: images of the ellipse axes.
+    const a00 = (a * cos + c * sin) * radiusX;
+    const a10 = (b * cos + d * sin) * radiusX;
+    const a01 = (-a * sin + c * cos) * radiusY;
+    const a11 = (-b * sin + d * cos) * radiusY;
+
+    // The image ellipse is described by the eigen-decomposition of `A·Aᵀ`.
+    const q11 = a00 * a00 + a01 * a01;
+    const q12 = a00 * a10 + a01 * a11;
+    const q22 = a10 * a10 + a11 * a11;
+
+    let axisX = 1;
+    let axisY = 0;
+    let major = q11;
+    let minor = q22;
+
+    if (q11 < q22) {
+      axisX = 0;
+      axisY = 1;
+      major = q22;
+      minor = q11;
+    }
+
+    if (Math.abs(q12) > 1e-12 * Math.max(major, minor)) {
+      const spread = Math.hypot(q11 - q22, 2 * q12);
+      major = (q11 + q22 + spread) / 2;
+      minor = (q11 + q22 - spread) / 2;
+      axisX = major - q22;
+      axisY = q12;
+      const length = Math.hypot(axisX, axisY);
+      axisX /= length;
+      axisY /= length;
+    }
+
+    rx = Math.sqrt(Math.max(major, 0));
+    ry = Math.sqrt(Math.max(minor, 0));
+    if (rx < EPSILON || ry < EPSILON) return collapsedArc(start, end);
+    rotation = normalizeDegrees(toDegrees(Math.atan2(axisY, axisX)));
+  }
+
+  return {
+    type: "arc",
+    cmd: "A",
+    start,
+    end,
+    rx: snapTransformValue(rx),
+    ry: snapTransformValue(ry),
+    rotation: snapTransformValue(rotation),
+    arc: segment.arc,
+    sweep,
+  };
+};
+
+/**
+ * Transform one segment, preserving its command kind where the axis allows.
+ *
+ * Affine maps preserve Bézier control-point relationships, so smooth (`S`/`T`)
+ * commands stay smooth. `H` and `V` carry only one coordinate each, so they are
+ * demoted to `L` as soon as the map stops keeping their axis fixed.
+ */
+export const transformSegment = (
+  segment: PathSegment,
+  matrix: Matrix
+): PathSegment => {
+  const start = applyMatrixToPoint(matrix, segment.start);
+  const end = applyMatrixToPoint(matrix, segment.end);
+  const cmd = segment.cmd ?? DEFAULT_COMMANDS[segment.type];
+
+  switch (segment.type) {
+    case "move":
+      return { type: "move", cmd, start, end };
+    case "line": {
+      const demoted =
+        (cmd === "H" && matrix[1] !== 0) || (cmd === "V" && matrix[2] !== 0)
+          ? "L"
+          : cmd;
+      return { type: "line", cmd: demoted, start, end };
+    }
+    case "quad":
+      return {
+        type: "quad",
+        cmd,
+        start,
+        end,
+        control: applyMatrixToPoint(matrix, segment.control),
+      };
+    case "cubic":
+      return {
+        type: "cubic",
+        cmd,
+        start,
+        end,
+        control1: applyMatrixToPoint(matrix, segment.control1),
+        control2: applyMatrixToPoint(matrix, segment.control2),
+      };
+    case "arc":
+      return transformArc(segment, matrix);
+    case "close":
+      return { type: "close", cmd: "Z", start, end };
+  }
+};
+
+/** Transform every segment of a stream without changing its command count. */
+export const transformSegments = (
+  segments: PathSegment[],
+  matrix: Matrix
+): PathSegment[] => segments.map((segment) => transformSegment(segment, matrix));
