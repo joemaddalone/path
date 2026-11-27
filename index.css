@@ -89,5 +89,14 @@ pre {
 }
 
 code {
-  white-space: pre-wrap
+  white-space: pre-wrap;
+}
+
+.api-toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-bottom: 10px;
+  font-family: monospace;
+  font-size: 14px;
 }

@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Web site created using create-snowpack-app"
+      content="Zero-dependency SVG and Canvas 2D path builder"
     />
     <title>@joemaddalone/path</title>
     <link
@@ -73,8 +73,60 @@
           source
         </a>
       </div>
+
+      <p>
+        Measure and sample any path without touching the DOM — tight bounding
+        boxes, arc length, points, and tangent angles along curves.
+      </p>
+      <div class="example">
+        <div id="metrics-demo"></div>
+        <a
+          href="https://github.com/joemaddalone/path/blob/master/demo/src/overview/metrics.js"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          source
+        </a>
+      </div>
+
+      <p>
+        Paths are composable data. Clone shapes, reverse winding order for
+        cutouts, and combine them into a single path.
+      </p>
+      <div class="example">
+        <div id="compose-demo"></div>
+        <a
+          href="https://github.com/joemaddalone/path/blob/master/demo/src/overview/compose.js"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          source
+        </a>
+      </div>
+
+      <p>
+        Translate, scale, rotate, or apply affine matrices directly to path
+        coordinates — baked into flat path data with no
+        <code>&lt;g&gt;</code> wrappers.
+      </p>
+      <div class="example">
+        <div id="transforms-demo"></div>
+        <a
+          href="https://github.com/joemaddalone/path/blob/master/demo/src/overview/transforms.js"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          source
+        </a>
+      </div>
+
       <div class="complex">
         <h3 class="ui-header">Did we mention it works in canvas too?</h3>
+        <p>
+          Draw straight to a Canvas 2D context with <code>toCanvas(ctx)</code>,
+          compile to <code>toPath2D()</code>, or export a JSON-serializable
+          <code>toDescriptor()</code> for headless and non-DOM environments.
+        </p>
         <canvas id="canvas"></canvas>
         <a
           href="https://github.com/joemaddalone/path/blob/master/demo/src/canvas/clock.js"
@@ -84,6 +136,11 @@
           source
         </a>
       </div>
+
+      <p>
+        Explore the full <a href="api.html">API reference</a> or browse
+        built-in <a href="macros.html">Macros &amp; Shapes</a>.
+      </p>
     </div>
     <script type="module" src="index.js"></script>
     <script type="module" src="prism.js"></script>
