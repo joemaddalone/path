@@ -462,3 +462,276 @@ describe('Path geometry metrics', () => {
     expect(path.getBBox().height).toBeCloseTo(100, 8);
   });
 });
+
+describe("Path composition", () => {
+  test("clone returns an independent copy", () => {
+    const original = new Path().M(10, 10).L(50, 50);
+    const copy = original.clone();
+
+    expect(copy).not.toBe(original);
+    expect(copy.toString()).toBe(original.toString());
+    expect(copy.currentPoint).toEqual({ x: 50, y: 50 });
+    expect(copy.startPoint).toEqual({ x: 10, y: 10 });
+
+    copy.L(100, 100);
+    expect(original.toString()).toBe("M10 10L50 50");
+    expect(copy.toString()).toBe("M10 10L50 50L100 100");
+  });
+
+  test("clone preserves geometry without sharing it", () => {
+    const original = new Path().M(50, 50).C(50, 150, 150, 150, 150, 50);
+    const copy = original.clone();
+
+    expect(copy.getBBox()).toEqual(original.getBBox());
+    expect(copy.getTotalLength()).toBeCloseTo(original.getTotalLength(), 8);
+
+    copy.L(0, 0);
+    expect(original.getBBox().maxY).toBe(125);
+    expect(copy.getBBox().maxY).toBe(125);
+    expect(copy.getTotalLength()).toBeGreaterThan(original.getTotalLength());
+  });
+
+  test("concat appends commands and subpaths", () => {
+    const a = new Path().M(0, 0).L(100, 0);
+    const b = new Path().M(100, 100).L(200, 100);
+
+    const result = a.concat(b);
+
+    expect(result).toBe(a);
+    expect(a.toString()).toBe("M0 0L100 0M100 100L200 100");
+    expect(a.currentPoint).toEqual({ x: 200, y: 100 });
+    expect(a.startPoint).toEqual({ x: 100, y: 100 });
+    expect(a.getTotalLength()).toBeCloseTo(200, 8);
+  });
+
+  test("add is an alias that accepts many paths", () => {
+    const a = new Path().M(0, 0);
+    const b = new Path().M(0, 0).L(10, 0);
+    const c = new Path().M(0, 0).L(0, 10);
+
+    expect(a.add(b, c)).toBe(a);
+    expect(a.toString()).toBe("M0 0M0 0L10 0M0 0L0 10");
+    expect(a.getTotalLength()).toBeCloseTo(20, 8);
+  });
+
+  test("concat ignores empty paths", () => {
+    const a = new Path().M(10, 10).L(20, 20);
+    const before = a.toString();
+
+    a.concat(new Path());
+
+    expect(a.toString()).toBe(before);
+    expect(a.toArray()).toHaveLength(2);
+    expect(a.currentPoint).toEqual({ x: 20, y: 20 });
+  });
+
+  test("concat can append the path to itself", () => {
+    const a = new Path().M(0, 0).L(10, 0);
+
+    a.concat(a);
+
+    expect(a.toString()).toBe("M0 0L10 0M0 0L10 0");
+    expect(a.getTotalLength()).toBeCloseTo(20, 8);
+  });
+
+  test("concat leaves the source path untouched", () => {
+    const a = new Path().M(0, 0);
+    const b = new Path().M(10, 10).L(20, 20);
+
+    a.concat(b);
+    b.L(30, 30);
+
+    expect(a.toString()).toBe("M0 0M10 10L20 20");
+    expect(b.toString()).toBe("M10 10L20 20L30 30");
+  });
+
+  test("clone composes immutably", () => {
+    const a = new Path().M(0, 0).L(10, 0);
+    const b = new Path().M(50, 50);
+
+    const combined = a.clone().concat(b);
+
+    expect(combined.toString()).toBe("M0 0L10 0M50 50");
+    expect(a.toString()).toBe("M0 0L10 0");
+  });
+});
+
+describe("Path reversal", () => {
+  /** Shoelace area sampled along the path, used to verify winding direction. */
+  const signedArea = (path: Path, steps = 1000): number => {
+    const total = path.getTotalLength();
+    let area = 0;
+    for (let i = 0; i < steps; i++) {
+      const a = path.getPointAtLength((total * i) / steps);
+      const b = path.getPointAtLength((total * (i + 1)) / steps);
+      area += a.x * b.y - b.x * a.y;
+    }
+    return area / 2;
+  };
+
+  test("reverses a straight line", () => {
+    const path = new Path().M(10, 10).L(100, 100).reverse();
+
+    expect(path.toString()).toBe("M100 100L10 10");
+    expect(path.currentPoint).toEqual({ x: 10, y: 10 });
+    expect(path.startPoint).toEqual({ x: 100, y: 100 });
+    expect(path.getTotalLength()).toBeCloseTo(Math.SQRT2 * 90, 8);
+  });
+
+  test("reverses cubic control points and keeps the geometry", () => {
+    const path = new Path().M(0, 0).C(0, 100, 100, 100, 100, 0);
+    const bbox = path.getBBox();
+    const length = path.getTotalLength();
+
+    path.reverse();
+
+    expect(path.toString()).toBe("M100 0C100 100 0 100 0 0");
+    expect(path.getBBox().minY).toBeCloseTo(bbox.minY, 8);
+    expect(path.getBBox().maxY).toBeCloseTo(bbox.maxY, 8);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+  });
+
+  test("inverts the arc sweep flag without moving the curve", () => {
+    const path = new Path().M(0, 0).A(100, 50, 0, 0, 1, 200, 0);
+    const bbox = path.getBBox();
+    const length = path.getTotalLength();
+
+    path.reverse();
+
+    expect(path.toString()).toBe("M200 0A100 50 0 0 0 0 0");
+    expect(path.currentPoint).toEqual({ x: 0, y: 0 });
+    expect(path.getBBox().minY).toBeCloseTo(bbox.minY, 6);
+    expect(path.getBBox().maxY).toBeCloseTo(bbox.maxY, 6);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+  });
+
+  test("reverses a closed contour and flips its winding", () => {
+    const path = new Path().M(0, 0).L(100, 0).L(100, 100).close();
+
+    const before = signedArea(path);
+    expect(before).toBeGreaterThan(0);
+
+    expect(path.reverse()).toBe(path);
+
+    expect(path.toString()).toBe("M0 0L100 100L100 0Z");
+    expect(path.getTotalLength()).toBeCloseTo(
+      200 + 100 * Math.SQRT2,
+      6,
+    );
+    expect(signedArea(path)).toBeCloseTo(-before, 1);
+  });
+
+  test("reverses each subpath and preserves their order", () => {
+    const path = new Path().M(0, 0).L(10, 0).M(100, 100).L(110, 100);
+
+    path.reverse();
+
+    expect(path.toString()).toBe("M10 0L0 0M110 100L100 100");
+    expect(path.currentPoint).toEqual({ x: 100, y: 100 });
+    expect(path.startPoint).toEqual({ x: 110, y: 100 });
+  });
+
+  test("reversing a circle preserves its metrics", () => {
+    const path = new Path().circle(100, 10, 10);
+    const bbox = path.getBBox();
+    const length = path.getTotalLength();
+
+    path.reverse();
+
+    expect(path.getBBox().minX).toBeCloseTo(bbox.minX, 6);
+    expect(path.getBBox().maxX).toBeCloseTo(bbox.maxX, 6);
+    expect(path.getBBox().width).toBeCloseTo(bbox.width, 6);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+    expect(path.currentPoint).toEqual({ x: 10, y: 10 });
+  });
+
+  test("reversing a path twice restores its geometry", () => {
+    const path = new Path().M(0, 0).L(100, 0).L(100, 100).close();
+    const original = path.toString();
+
+    path.reverse().reverse();
+
+    // Reversal rewrites every command in absolute form, so only case can differ.
+    expect(path.toString().toUpperCase()).toBe(original.toUpperCase());
+  });
+
+  test("reversing an empty path is a no-op", () => {
+    const path = new Path();
+
+    expect(path.reverse()).toBe(path);
+    expect(path.toString()).toBe("");
+  });
+});
+
+describe("Path coordinate normalization", () => {
+  test("toAbsolute resolves relative commands", () => {
+    const path = new Path().M(10, 10).l(20, 20).v(10).h(-5);
+
+    expect(path.toAbsolute().toString()).toBe("M10 10L30 30V40H25");
+  });
+
+  test("toRelative converts absolute commands to deltas", () => {
+    const path = new Path().M(10, 10).l(20, 20).v(10).h(-5).toAbsolute();
+
+    expect(path.toRelative().toString()).toBe("M10 10l20 20v10h-5");
+  });
+
+  test("treats a leading relative move as absolute", () => {
+    const path = new Path().m(10, 10).l(5, 5);
+
+    expect(path.toAbsolute().toString()).toBe("M10 10L15 15");
+  });
+
+  test("normalizes a mixed path without moving its geometry", () => {
+    const path = new Path()
+      .M(10, 10)
+      .c(10, 20, 30, 20, 40, 0)
+      .s(10, -10, 20, 0)
+      .q(10, 10, 20, 0)
+      .t(20, 0)
+      .a(10, 10, 0, 0, 1, 20, 0);
+
+    const bbox = path.getBBox();
+    const length = path.getTotalLength();
+
+    const absolute = path.toAbsolute().toString();
+    expect(absolute).toBe(absolute.toUpperCase());
+    expect(path.getBBox().minX).toBeCloseTo(bbox.minX, 8);
+    expect(path.getBBox().minY).toBeCloseTo(bbox.minY, 8);
+    expect(path.getBBox().maxX).toBeCloseTo(bbox.maxX, 8);
+    expect(path.getBBox().maxY).toBeCloseTo(bbox.maxY, 8);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+
+    const relative = path.toRelative().toString();
+    expect(relative.startsWith("M")).toBe(true);
+    expect(relative.slice(1)).toBe(relative.slice(1).toLowerCase());
+    expect(path.getBBox().minX).toBeCloseTo(bbox.minX, 8);
+    expect(path.getBBox().maxY).toBeCloseTo(bbox.maxY, 8);
+    expect(path.getTotalLength()).toBeCloseTo(length, 6);
+  });
+
+  test("round trips between absolute and relative", () => {
+    const path = new Path().M(5, 5).l(10, 0).h(5).v(-10);
+    const absolute = path.toAbsolute().toString();
+
+    expect(path.toRelative().toAbsolute().toString()).toBe(absolute);
+  });
+
+  test("keeps the parsed command structure", () => {
+    const path = new Path().M(10, 10).l(20, 20).v(10).h(-5).toAbsolute();
+
+    expect(path.toCommands()).toEqual([
+      ["M", 10, 10],
+      ["L", 30, 30],
+      ["V", 40],
+      ["H", 25],
+    ]);
+  });
+
+  test("normalization is a no-op on an empty path", () => {
+    const path = new Path();
+
+    expect(path.toAbsolute().toString()).toBe("");
+    expect(path.toRelative().toString()).toBe("");
+  });
+});

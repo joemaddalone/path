@@ -3,8 +3,13 @@
 import { describe, it, expect } from "vitest";
 import {
   buildLengthIndex,
+  cloneSegments,
   computeBoundingBox,
+  partitionSubpaths,
   pointAtLength,
+  reverseSegments,
+  segmentsToAbsoluteCommands,
+  segmentsToRelativeCommands,
   tangentAtLength,
   type PathSegment,
 } from "./geometry";
@@ -398,5 +403,337 @@ describe("tangentAtLength", () => {
     const tangent = tangentAtLength(index, 0);
     expect(Math.hypot(tangent.x, tangent.y)).toBeCloseTo(1, 8);
     expect(Number.isFinite(tangent.angle)).toBe(true);
+  });
+});
+
+describe("cloneSegments", () => {
+  it("copies points so two paths never share mutable state", () => {
+    const source: PathSegment[] = [
+      { type: "move", cmd: "M", start: { x: 0, y: 0 }, end: { x: 10, y: 10 } },
+      {
+        type: "cubic",
+        cmd: "C",
+        start: { x: 10, y: 10 },
+        control1: { x: 20, y: 0 },
+        control2: { x: 30, y: 20 },
+        end: { x: 40, y: 10 },
+      },
+    ];
+
+    const copy = cloneSegments(source);
+    expect(copy).toEqual(source);
+    expect(copy[1]).not.toBe(source[1]);
+
+    copy[1].end.x = 999;
+    expect(source[1].end.x).toBe(40);
+  });
+});
+
+describe("partitionSubpaths", () => {
+  it("splits at moves and marks closed contours", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      { type: "line", start: { x: 0, y: 0 }, end: { x: 10, y: 0 } },
+      { type: "close", start: { x: 10, y: 0 }, end: { x: 0, y: 0 } },
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 50, y: 50 } },
+      { type: "line", start: { x: 50, y: 50 }, end: { x: 60, y: 50 } },
+    ];
+
+    const subpaths = partitionSubpaths(segments);
+    expect(subpaths).toHaveLength(2);
+    expect(subpaths[0].start).toEqual({ x: 0, y: 0 });
+    expect(subpaths[0].closed).toBe(true);
+    expect(subpaths[0].segments).toHaveLength(2);
+    expect(subpaths[1].start).toEqual({ x: 50, y: 50 });
+    expect(subpaths[1].closed).toBe(false);
+    expect(subpaths[1].segments).toHaveLength(1);
+  });
+
+  it("preserves move-only anchors", () => {
+    const subpaths = partitionSubpaths([
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 10, y: 10 } },
+    ]);
+
+    expect(subpaths).toHaveLength(1);
+    expect(subpaths[0].start).toEqual({ x: 10, y: 10 });
+    expect(subpaths[0].segments).toHaveLength(0);
+  });
+});
+
+describe("reverseSegments", () => {
+  it("reverses a straight line", () => {
+    const segments: PathSegment[] = [
+      { type: "move", cmd: "M", start: { x: 10, y: 10 }, end: { x: 10, y: 10 } },
+      { type: "line", cmd: "L", start: { x: 10, y: 10 }, end: { x: 100, y: 100 } },
+    ];
+
+    expect(segmentsToAbsoluteCommands(reverseSegments(segments))).toEqual([
+      "M100 100",
+      "L10 10",
+    ]);
+  });
+
+  it("swaps cubic control points and materializes smooth commands", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "cubic",
+        cmd: "S",
+        start: { x: 0, y: 0 },
+        control1: { x: 10, y: 20 },
+        control2: { x: 30, y: 40 },
+        end: { x: 50, y: 0 },
+      },
+    ];
+
+    const reversed = reverseSegments(segments)[1];
+    expect(reversed).toMatchObject({
+      type: "cubic",
+      cmd: "C",
+      start: { x: 50, y: 0 },
+      end: { x: 0, y: 0 },
+      control1: { x: 30, y: 40 },
+      control2: { x: 10, y: 20 },
+    });
+  });
+
+  it("keeps the quadratic control point", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "quad",
+        cmd: "T",
+        start: { x: 0, y: 0 },
+        control: { x: 50, y: -100 },
+        end: { x: 100, y: 0 },
+      },
+    ];
+
+    const reversed = reverseSegments(segments)[1];
+    expect(reversed).toMatchObject({
+      type: "quad",
+      cmd: "Q",
+      start: { x: 100, y: 0 },
+      end: { x: 0, y: 0 },
+      control: { x: 50, y: -100 },
+    });
+  });
+
+  it("inverts the arc sweep flag and preserves radii and flags", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "arc",
+        cmd: "A",
+        start: { x: 0, y: 0 },
+        end: { x: 100, y: 0 },
+        rx: 50,
+        ry: 25,
+        rotation: 30,
+        arc: 1,
+        sweep: 1,
+      },
+    ];
+
+    const reversed = reverseSegments(segments)[1];
+    expect(reversed).toMatchObject({
+      type: "arc",
+      start: { x: 100, y: 0 },
+      end: { x: 0, y: 0 },
+      rx: 50,
+      ry: 25,
+      rotation: 30,
+      arc: 1,
+      sweep: 0,
+    });
+  });
+
+  it("closes a reversed contour at its anchor", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      { type: "line", start: { x: 0, y: 0 }, end: { x: 100, y: 0 } },
+      { type: "line", start: { x: 100, y: 0 }, end: { x: 100, y: 100 } },
+      { type: "close", start: { x: 100, y: 100 }, end: { x: 0, y: 0 } },
+    ];
+
+    expect(segmentsToAbsoluteCommands(reverseSegments(segments))).toEqual([
+      "M0 0",
+      "L100 100",
+      "L100 0",
+      "Z",
+    ]);
+  });
+
+  it("materializes a curved opening edge and closes behind it", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "quad",
+        start: { x: 0, y: 0 },
+        control: { x: 0, y: -100 },
+        end: { x: 100, y: 0 },
+      },
+      { type: "line", start: { x: 100, y: 0 }, end: { x: 100, y: 50 } },
+      { type: "close", start: { x: 100, y: 50 }, end: { x: 0, y: 0 } },
+    ];
+
+    const reversed = reverseSegments(segments);
+    expect(segmentsToAbsoluteCommands(reversed)).toEqual([
+      "M0 0",
+      "L100 50",
+      "L100 0",
+      "Q0 -100 0 0",
+      "Z",
+    ]);
+
+    const before = computeBoundingBox(segments);
+    const after = computeBoundingBox(reversed);
+    expect(after.minY).toBeCloseTo(before.minY, 8);
+    expect(after.maxY).toBeCloseTo(before.maxY, 8);
+  });
+
+  it("reverses each subpath while preserving their order", () => {
+    const segments = build()
+      .move(0, 0)
+      .line(10, 0)
+      .move(100, 100)
+      .line(110, 100).segments;
+
+    expect(segmentsToAbsoluteCommands(reverseSegments(segments))).toEqual([
+      "M10 0",
+      "L0 0",
+      "M110 100",
+      "L100 100",
+    ]);
+  });
+
+  it("preserves the path length of a circular contour", () => {
+    const segments = build()
+      .move(150, 100)
+      .arc(50, 50, 0, 0, 1, 50, 100)
+      .arc(50, 50, 0, 0, 1, 150, 100).segments;
+
+    const before = buildLengthIndex(segments).total;
+    const after = buildLengthIndex(reverseSegments(segments)).total;
+    expect(after).toBeCloseTo(before, 6);
+  });
+});
+
+describe("segmentsToAbsoluteCommands", () => {
+  it("resolves coordinates and preserves compact command kinds", () => {
+    const segments: PathSegment[] = [
+      { type: "move", cmd: "M", start: { x: 0, y: 0 }, end: { x: 10, y: 10 } },
+      { type: "line", cmd: "H", start: { x: 10, y: 10 }, end: { x: 30, y: 10 } },
+      { type: "line", cmd: "V", start: { x: 30, y: 10 }, end: { x: 30, y: 20 } },
+      {
+        type: "quad",
+        cmd: "T",
+        start: { x: 30, y: 20 },
+        control: { x: 40, y: 10 },
+        end: { x: 50, y: 20 },
+      },
+      {
+        type: "cubic",
+        cmd: "S",
+        start: { x: 50, y: 20 },
+        control1: { x: 60, y: 30 },
+        control2: { x: 70, y: 10 },
+        end: { x: 80, y: 20 },
+      },
+      {
+        type: "arc",
+        cmd: "A",
+        start: { x: 80, y: 20 },
+        end: { x: 100, y: 20 },
+        rx: 10,
+        ry: 5,
+        rotation: 0,
+        arc: 0,
+        sweep: 1,
+      },
+      { type: "close", cmd: "Z", start: { x: 100, y: 20 }, end: { x: 10, y: 10 } },
+    ];
+
+    expect(segmentsToAbsoluteCommands(segments)).toEqual([
+      "M10 10",
+      "H30",
+      "V20",
+      "T50 20",
+      "S70 10 80 20",
+      "A10 5 0 0 1 100 20",
+      "Z",
+    ]);
+  });
+});
+
+describe("segmentsToRelativeCommands", () => {
+  it("keeps the anchor absolute and offsets every other command", () => {
+    const segments: PathSegment[] = [
+      { type: "move", cmd: "M", start: { x: 0, y: 0 }, end: { x: 10, y: 10 } },
+      { type: "line", cmd: "H", start: { x: 10, y: 10 }, end: { x: 30, y: 10 } },
+      { type: "line", cmd: "V", start: { x: 30, y: 10 }, end: { x: 30, y: 20 } },
+      {
+        type: "quad",
+        cmd: "T",
+        start: { x: 30, y: 20 },
+        control: { x: 40, y: 10 },
+        end: { x: 50, y: 20 },
+      },
+      {
+        type: "cubic",
+        cmd: "S",
+        start: { x: 50, y: 20 },
+        control1: { x: 60, y: 30 },
+        control2: { x: 70, y: 10 },
+        end: { x: 80, y: 20 },
+      },
+      {
+        type: "arc",
+        cmd: "A",
+        start: { x: 80, y: 20 },
+        end: { x: 100, y: 20 },
+        rx: 10,
+        ry: 5,
+        rotation: 0,
+        arc: 0,
+        sweep: 1,
+      },
+      { type: "close", cmd: "Z", start: { x: 100, y: 20 }, end: { x: 10, y: 10 } },
+    ];
+
+    expect(segmentsToRelativeCommands(segments)).toEqual([
+      "M10 10",
+      "h20",
+      "v10",
+      "t20 0",
+      "s20 -10 30 0",
+      "a10 5 0 0 1 20 0",
+      "z",
+    ]);
+  });
+
+  it("offsets quadratic and cubic control points", () => {
+    const segments: PathSegment[] = [
+      { type: "move", start: { x: 0, y: 0 }, end: { x: 0, y: 0 } },
+      {
+        type: "quad",
+        start: { x: 0, y: 0 },
+        control: { x: 10, y: 20 },
+        end: { x: 20, y: 0 },
+      },
+      {
+        type: "cubic",
+        start: { x: 20, y: 0 },
+        control1: { x: 30, y: 5 },
+        control2: { x: 40, y: -5 },
+        end: { x: 50, y: 0 },
+      },
+    ];
+
+    expect(segmentsToRelativeCommands(segments)).toEqual([
+      "M0 0",
+      "q10 20 20 0",
+      "c10 5 20 -5 30 0",
+    ]);
   });
 });

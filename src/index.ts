@@ -2,14 +2,20 @@ import docs from "./docs";
 import * as mathUtils from "./utils/math";
 import {
   buildLengthIndex,
+  cloneSegments,
   computeBoundingBox,
   normalizePoint,
   pointAtLength,
+  reverseSegments,
+  segmentsToAbsoluteCommands,
+  segmentsToRelativeCommands,
   tangentAtLength,
   type BoundingBox,
   type LengthIndex,
   type PathSegment,
   type Point,
+  type SegmentType,
+  type Subpath,
   type Tangent,
 } from "./utils/geometry";
 
@@ -252,7 +258,7 @@ export default class Path {
    */
   moveTo = (x: number, y: number, relative = false): Path => {
     const end = this.resolvePoint(x, y, relative);
-    this.segments.push({ type: "move", start: { ...this.pen }, end });
+    this.segments.push({ type: "move", cmd: "M", start: { ...this.pen }, end });
     this.pen = end;
     this.subpathStart = { ...end };
     this.resetControls();
@@ -273,7 +279,7 @@ export default class Path {
    */
   lineTo = (x: number, y: number, relative = false): Path => {
     const end = this.resolvePoint(x, y, relative);
-    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.segments.push({ type: "line", cmd: "L", start: { ...this.pen }, end });
     this.pen = end;
     this.resetControls();
     this.pathData.push(`${relative ? "l" : "L"}${x} ${y}`);
@@ -295,7 +301,7 @@ export default class Path {
       x: relative ? this.pen.x + x : x,
       y: this.pen.y,
     });
-    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.segments.push({ type: "line", cmd: "H", start: { ...this.pen }, end });
     this.pen = end;
     this.resetControls();
     this.pathData.push(`${relative ? "h" : "H"}${x}`);
@@ -317,7 +323,7 @@ export default class Path {
       x: this.pen.x,
       y: relative ? this.pen.y + x : x,
     });
-    this.segments.push({ type: "line", start: { ...this.pen }, end });
+    this.segments.push({ type: "line", cmd: "V", start: { ...this.pen }, end });
     this.pen = end;
     this.resetControls();
     this.pathData.push(`${relative ? "v" : "V"}${x}`);
@@ -349,6 +355,7 @@ export default class Path {
     const end = this.resolvePoint(ex, ey, relative);
     this.segments.push({
       type: "quad",
+      cmd: "Q",
       start: { ...this.pen },
       control,
       end,
@@ -377,6 +384,7 @@ export default class Path {
     const end = this.resolvePoint(ex, ey, relative);
     this.segments.push({
       type: "quad",
+      cmd: "T",
       start: { ...this.pen },
       control,
       end,
@@ -418,6 +426,7 @@ export default class Path {
     const end = this.resolvePoint(ex, ey, relative);
     this.segments.push({
       type: "cubic",
+      cmd: "C",
       start: { ...this.pen },
       control1,
       control2,
@@ -458,6 +467,7 @@ export default class Path {
     const end = this.resolvePoint(ex, ey, relative);
     this.segments.push({
       type: "cubic",
+      cmd: "S",
       start: { ...this.pen },
       control1,
       control2,
@@ -503,6 +513,7 @@ export default class Path {
     const end = this.resolvePoint(ex, ey, relative);
     this.segments.push({
       type: "arc",
+      cmd: "A",
       start: { ...this.pen },
       end,
       rx,
@@ -532,6 +543,7 @@ export default class Path {
   close = (): Path => {
     this.segments.push({
       type: "close",
+      cmd: "Z",
       start: { ...this.pen },
       end: { ...this.subpathStart },
     });
@@ -629,6 +641,165 @@ export default class Path {
       };
     }
     return this.lengthIndexCache.index;
+  };
+
+  // ============================================================================
+  // CLONING, COMPOSITION & MANIPULATION
+  // ============================================================================
+
+  /**
+   * Create an independent deep copy of this path.
+   *
+   * Commands, segments and pen state are duplicated, so drawing on either
+   * instance never affects the other. This is the immutable counterpart to the
+   * mutating `concat`, `reverse`, `toAbsolute` and `toRelative` methods.
+   *
+   * @returns {Path} A detached copy with identical geometry
+   */
+  clone = (): Path => {
+    const copy = new Path();
+    copy.pathData = [...this.pathData];
+    copy.segments = cloneSegments(this.segments);
+    copy.pen = { ...this.pen };
+    copy.subpathStart = { ...this.subpathStart };
+    copy.lastCubicControl = this.lastCubicControl
+      ? { ...this.lastCubicControl }
+      : null;
+    copy.lastQuadControl = this.lastQuadControl
+      ? { ...this.lastQuadControl }
+      : null;
+    copy.lengthIndexCache = null;
+    return copy;
+  };
+
+  /**
+   * Append the commands and subpaths of one or more paths to this one.
+   *
+   * Mutates and returns this instance for chaining. Use `clone().concat(...)`
+   * when the receiver must stay untouched. Empty paths contribute nothing, and
+   * passing this instance appends a snapshot rather than looping.
+   *
+   * @param {...Path[]} paths - Paths to append, in order
+   * @returns {Path} This instance
+   */
+  concat = (...paths: Path[]): Path => {
+    const selfSnapshot = paths.includes(this)
+      ? { commands: [...this.pathData], segments: cloneSegments(this.segments) }
+      : null;
+    let appended = false;
+
+    for (const path of paths) {
+      if (!(path instanceof Path)) continue;
+      const isSelf = path === this && selfSnapshot !== null;
+
+      const commands = isSelf ? selfSnapshot!.commands : [...path.pathData];
+      if (commands.length === 0) continue;
+
+      const segments = cloneSegments(
+        isSelf ? selfSnapshot!.segments : path.segments
+      );
+
+      this.pathData.push(...commands);
+      this.segments.push(...segments);
+      appended = true;
+    }
+
+    if (!appended) return this;
+
+    this.lengthIndexCache = null;
+    this.rebuildStateFromSegments();
+    return this;
+  };
+
+  /**
+   * Alias for `concat`.
+   *
+   * @param {...Path[]} paths - Paths to append, in order
+   * @returns {Path} This instance
+   */
+  add = (...paths: Path[]): Path => this.concat(...paths);
+
+  /**
+   * Reverse the traversal direction and winding order of every subpath.
+   *
+   * Endpoints swap, cubic control points trade places and arc sweep flags flip,
+   * so the path traces identical geometry backwards. That makes punchouts for
+   * compound fill rules, backwards stroke draw-in animations and end-to-end
+   * stitching possible.
+   *
+   * @returns {Path} This instance
+   */
+  reverse = (): Path => {
+    if (this.segments.length === 0) return this;
+
+    this.segments = reverseSegments(this.segments);
+    this.pathData = segmentsToAbsoluteCommands(this.segments);
+    this.lengthIndexCache = null;
+    this.rebuildStateFromSegments();
+    return this;
+  };
+
+  /**
+   * Convert every command to absolute coordinates.
+   *
+   * Command kinds are preserved (`h` becomes `H`, `s` becomes `S`, and so on)
+   * and relative arguments are resolved against the pen position, so geometry is
+   * unchanged while output becomes canonical and comparable.
+   *
+   * @returns {Path} This instance
+   */
+  toAbsolute = (): Path => {
+    this.pathData = segmentsToAbsoluteCommands(this.segments);
+    return this;
+  };
+
+  /**
+   * Convert every command after the initial anchor to relative offsets.
+   *
+   * The first command stays absolute so the path keeps an origin. Geometry is
+   * unchanged, which makes the result suitable for compact serialization.
+   *
+   * @returns {Path} This instance
+   */
+  toRelative = (): Path => {
+    this.pathData = segmentsToRelativeCommands(this.segments);
+    return this;
+  };
+
+  /** Re-derive pen, anchor and reflected control state from the segment stream */
+  private rebuildStateFromSegments = (): void => {
+    this.pen = { x: 0, y: 0 };
+    this.subpathStart = { x: 0, y: 0 };
+    this.lastCubicControl = null;
+    this.lastQuadControl = null;
+
+    for (const segment of this.segments) {
+      switch (segment.type) {
+        case "move":
+          this.pen = { ...segment.end };
+          this.subpathStart = { ...segment.end };
+          this.resetControls();
+          break;
+        case "quad":
+          this.pen = { ...segment.end };
+          this.lastQuadControl = { ...segment.control };
+          this.lastCubicControl = null;
+          break;
+        case "cubic":
+          this.pen = { ...segment.end };
+          this.lastCubicControl = { ...segment.control2 };
+          this.lastQuadControl = null;
+          break;
+        case "close":
+          this.pen = { ...this.subpathStart };
+          this.resetControls();
+          break;
+        default:
+          this.pen = { ...segment.end };
+          this.resetControls();
+          break;
+      }
+    }
   };
 
   // ============================================================================
@@ -1505,4 +1676,11 @@ export default class Path {
   };
 }
 
-export type { BoundingBox, Point, Tangent };
+export type {
+  BoundingBox,
+  PathSegment,
+  Point,
+  SegmentType,
+  Subpath,
+  Tangent,
+};

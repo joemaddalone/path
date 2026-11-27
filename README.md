@@ -175,6 +175,71 @@ Angles are in degrees from -180 to 180, where `0` points along positive X.
 `getTangentAt` also returns the normalized direction vector, which is handy for
 orienting markers and text along a curve.
 
+## Composition & Manipulation
+
+Paths behave like composable data: they can be copied, joined, reversed and
+normalized, with no runtime dependency and no DOM.
+
+### clone()
+
+`clone()` returns a detached `Path` with the same commands, pen state and
+geometry. Drawing on either instance never affects the other.
+
+```js
+const original = new Path().M(10, 10).L(50, 50);
+const copy = original.clone();
+
+copy.L(100, 100);
+
+original.toString(); // M10 10L50 50
+copy.toString(); // M10 10L50 50L100 100
+```
+
+### concat() / add()
+
+`concat(...paths)` (aliased as `add(...paths)`) appends the commands and subpaths
+of one or more paths to the receiver. It mutates and returns the receiver for
+chaining, ignores empty paths, and can safely append the path to itself. Use
+`clone().concat(...)` when the receiver must stay untouched.
+
+```js
+const line = new Path().M(0, 0).L(100, 0);
+const other = new Path().M(100, 100).L(200, 100);
+
+line.concat(other);
+line.toString(); // M0 0L100 0M100 100L200 100
+
+const combined = line.clone().add(other);
+```
+
+### reverse()
+
+`reverse()` flips the traversal direction of every subpath while keeping the
+bounding box and length identical. Endpoints swap, cubic control points trade
+places and arc sweep flags invert. The result starts at the vertex the path
+ended on, so punchouts for `fill-rule="evenodd"`, backwards stroke draw-ins and
+end-to-end stitching all work without extra math.
+
+```js
+new Path().M(0, 0).L(100, 100).reverse().toString(); // M100 100L0 0
+
+const hole = new Path().circle(50, 100, 100).reverse(); // opposite winding
+```
+
+### toAbsolute() / toRelative()
+
+`toAbsolute()` rewrites every command with true Cartesian coordinates, while
+`toRelative()` rewrites everything after the initial anchor as offsets. Command
+kinds are preserved (`h` becomes `H`, `s` becomes `S`, and so on), so the output
+stays compact and geometry never moves.
+
+```js
+const path = new Path().M(10, 10).l(20, 20).v(10).h(-5);
+
+path.toAbsolute().toString(); // M10 10L30 30V40H25
+path.toRelative().toString(); // M10 10l20 20v10h-5
+```
+
 ## Macros
 
 Macros are a way to save a common set of path steps for reuse.

@@ -2,7 +2,7 @@
  * Analytical geometry engine for SVG path segments.
  *
  * Every calculation here is pure mathematics: no DOM, no browser APIs and no
- * external dependencies. That makes pen tracking, bounding boxes, lengths and
+ * external dependencies. That makes pen tracking, bounding boxes, lengths, and
  * distance sampling available in Node.js, SSR, Web Workers and headless tests.
  */
 
@@ -38,6 +38,14 @@ export interface BaseSegment {
   type: SegmentType;
   start: Point;
   end: Point;
+  /**
+   * Original SVG command letter, in uppercase.
+   *
+   * Preserved so serialization keeps compact forms such as `H`, `V`, `S` and
+   * `T` after normalization instead of rewriting them as generic lines or
+   * curves.
+   */
+  cmd?: string;
   /** Cached arc length, populated the first time metrics are computed. */
   length?: number;
 }
@@ -81,6 +89,16 @@ export type PathSegment =
   | CubicSegment
   | ArcSegment
   | CloseSegment;
+
+/** A single contour: one anchor plus the drawing segments that follow it. */
+export interface Subpath {
+  /** Anchor established by the move that opened this subpath. */
+  start: Point;
+  /** Drawing segments, excluding the opening move. */
+  segments: PathSegment[];
+  /** True when the contour terminates with a close command. */
+  closed: boolean;
+}
 
 const EPSILON = 1e-12;
 const TWO_PI = Math.PI * 2;
@@ -695,3 +713,325 @@ export const computeBoundingBox = (segments: PathSegment[]): BoundingBox => {
     height: maxY - minY,
   };
 };
+
+// ============================================================================
+// CLONING & SUBPATH PARTITIONING
+// ============================================================================
+
+/** Deep copy a coordinate so two paths never share a mutable point. */
+export const clonePoint = (point: Point): Point => ({ x: point.x, y: point.y });
+
+/** Deep copy a segment, including its command letter and control points. */
+export const cloneSegment = (segment: PathSegment): PathSegment => {
+  const shared = {
+    start: clonePoint(segment.start),
+    end: clonePoint(segment.end),
+    cmd: segment.cmd,
+    length: segment.length,
+  };
+
+  switch (segment.type) {
+    case "move":
+      return { type: "move", ...shared };
+    case "line":
+      return { type: "line", ...shared };
+    case "quad":
+      return { type: "quad", ...shared, control: clonePoint(segment.control) };
+    case "cubic":
+      return {
+        type: "cubic",
+        ...shared,
+        control1: clonePoint(segment.control1),
+        control2: clonePoint(segment.control2),
+      };
+    case "arc":
+      return {
+        type: "arc",
+        ...shared,
+        rx: segment.rx,
+        ry: segment.ry,
+        rotation: segment.rotation,
+        arc: segment.arc,
+        sweep: segment.sweep,
+      };
+    case "close":
+      return { type: "close", ...shared };
+  }
+};
+
+/** Deep copy a segment list. */
+export const cloneSegments = (segments: PathSegment[]): PathSegment[] =>
+  segments.map(cloneSegment);
+
+/**
+ * Split a segment stream into subpaths at every move command.
+ *
+ * Drawing commands that appear before any move form an implicit subpath that
+ * starts at the first segment's start point. Move-only subpaths are preserved so
+ * anchors survive a reversal round trip. The returned segments are references to
+ * the input stream, not copies.
+ */
+export const partitionSubpaths = (segments: PathSegment[]): Subpath[] => {
+  const subpaths: Subpath[] = [];
+  let current: Subpath | null = null;
+
+  for (const segment of segments) {
+    if (segment.type === "move") {
+      current = { start: clonePoint(segment.end), segments: [], closed: false };
+      subpaths.push(current);
+      continue;
+    }
+
+    if (!current) {
+      current = {
+        start: clonePoint(segment.start),
+        segments: [],
+        closed: false,
+      };
+      subpaths.push(current);
+    }
+
+    current.segments.push(segment);
+    current.closed = segment.type === "close";
+  }
+
+  return subpaths;
+};
+
+// ============================================================================
+// SEGMENT REVERSAL
+// ============================================================================
+
+/**
+ * Invert a single drawing segment.
+ *
+ * Lines swap endpoints, quadratics keep their control point, cubics swap their
+ * control points, and arcs invert their sweep flag so the identical arc is
+ * traced in the opposite direction. Smooth (`S`/`T`) segments are materialized
+ * into their explicit form, because a reflected control point would no longer be
+ * implicit after the segment order changes.
+ */
+export const reverseSegment = (segment: PathSegment): PathSegment => {
+  const start = clonePoint(segment.end);
+  const end = clonePoint(segment.start);
+
+  switch (segment.type) {
+    case "move":
+      return { type: "move", cmd: "M", start, end };
+    case "line":
+      return { type: "line", cmd: "L", start, end };
+    case "quad":
+      return {
+        type: "quad",
+        cmd: "Q",
+        start,
+        end,
+        control: clonePoint(segment.control),
+      };
+    case "cubic":
+      return {
+        type: "cubic",
+        cmd: "C",
+        start,
+        end,
+        control1: clonePoint(segment.control2),
+        control2: clonePoint(segment.control1),
+      };
+    case "arc":
+      return {
+        type: "arc",
+        cmd: "A",
+        start,
+        end,
+        rx: segment.rx,
+        ry: segment.ry,
+        rotation: segment.rotation,
+        arc: segment.arc,
+        sweep: segment.sweep === 1 ? 0 : 1,
+      };
+    case "close":
+      // A close is a straight edge back to the anchor, so reversing it is a line.
+      return { type: "line", cmd: "L", start, end };
+  }
+};
+
+/** A move that only positions the pen, used to open a reversed subpath. */
+const anchorMove = (point: Point): MoveSegment => ({
+  type: "move",
+  cmd: "M",
+  start: clonePoint(point),
+  end: clonePoint(point),
+});
+
+/** Invert one subpath while keeping its contour topology. */
+const reverseSubpath = (subpath: Subpath): PathSegment[] => {
+  const drawing = subpath.segments;
+  if (drawing.length === 0) return [anchorMove(subpath.start)];
+
+  // The reversed traversal begins where the original one ended.
+  const start = drawing[drawing.length - 1].end;
+  const result: PathSegment[] = [anchorMove(start)];
+
+  for (let i = drawing.length - 1; i >= 0; i--) {
+    const segment = drawing[i];
+
+    // A close that begins where it ends carries no geometry (a contour that
+    // already returned to its anchor), so it never needs reversing.
+    if (
+      segment.type === "close" &&
+      distanceBetween(segment.start, segment.end) < EPSILON
+    ) {
+      continue;
+    }
+
+    const reversed = reverseSegment(segment);
+
+    // A closed contour ends where it begins, so a straight opening edge is
+    // exactly the geometry a close command produces.
+    if (subpath.closed && i === 0 && reversed.type === "line") {
+      result.push({
+        type: "close",
+        cmd: "Z",
+        start: clonePoint(reversed.start),
+        end: clonePoint(reversed.end),
+      });
+      continue;
+    }
+
+    result.push(reversed);
+  }
+
+  // Curved opening edges must be drawn back to the anchor, then closed.
+  if (subpath.closed && result[result.length - 1].type !== "close") {
+    const anchor = result[result.length - 1].end;
+    result.push({
+      type: "close",
+      cmd: "Z",
+      start: clonePoint(anchor),
+      end: clonePoint(anchor),
+    });
+  }
+
+  return result;
+};
+
+/**
+ * Reverse every subpath of a segment stream.
+ *
+ * Subpaths keep their relative order; only the traversal direction inside each
+ * contour changes.
+ */
+export const reverseSegments = (segments: PathSegment[]): PathSegment[] =>
+  partitionSubpaths(segments).flatMap(reverseSubpath);
+
+// ============================================================================
+// COMMAND SERIALIZATION
+// ============================================================================
+
+/** Command letters used when a segment carries no recorded command. */
+const DEFAULT_COMMANDS: Record<SegmentType, string> = {
+  move: "M",
+  line: "L",
+  quad: "Q",
+  cubic: "C",
+  arc: "A",
+  close: "Z",
+};
+
+/** Avoid the `-0` string that subtracting identical coordinates can produce. */
+const formatNumber = (value: number): string =>
+  Object.is(value, -0) ? "0" : String(value);
+
+/** Serialize a point as SVG argument text. */
+const pointArgs = (point: Point): string =>
+  `${formatNumber(point.x)} ${formatNumber(point.y)}`;
+
+/** Absolute command letter for a segment. */
+const commandOf = (segment: PathSegment): string =>
+  (segment.cmd ?? DEFAULT_COMMANDS[segment.type]).toUpperCase();
+
+/** Serialize one segment using absolute coordinates. */
+const absoluteCommand = (segment: PathSegment): string => {
+  const cmd = commandOf(segment);
+
+  switch (segment.type) {
+    case "move":
+      return `M${pointArgs(segment.end)}`;
+    case "close":
+      return "Z";
+    case "line":
+      if (cmd === "H") return `H${formatNumber(segment.end.x)}`;
+      if (cmd === "V") return `V${formatNumber(segment.end.y)}`;
+      return `L${pointArgs(segment.end)}`;
+    case "quad":
+      if (cmd === "T") return `T${pointArgs(segment.end)}`;
+      return `Q${pointArgs(segment.control)} ${pointArgs(segment.end)}`;
+    case "cubic":
+      if (cmd === "S") {
+        return `S${pointArgs(segment.control2)} ${pointArgs(segment.end)}`;
+      }
+      return `C${pointArgs(segment.control1)} ${pointArgs(
+        segment.control2
+      )} ${pointArgs(segment.end)}`;
+    case "arc":
+      return `A${formatNumber(segment.rx)} ${formatNumber(
+        segment.ry
+      )} ${formatNumber(segment.rotation)} ${segment.arc} ${segment.sweep} ${
+        pointArgs(segment.end)
+      }`;
+  }
+};
+
+/** Serialize one segment using offsets from the preceding pen position. */
+const relativeCommand = (segment: PathSegment, index: number): string => {
+  // The initial anchor stays absolute so the path still has an origin.
+  if (index === 0) return absoluteCommand(segment);
+
+  const cmd = commandOf(segment);
+  const base = segment.start;
+  const offsetX = (value: number): string => formatNumber(value - base.x);
+  const offsetY = (value: number): string => formatNumber(value - base.y);
+  const dx = offsetX(segment.end.x);
+  const dy = offsetY(segment.end.y);
+
+  switch (segment.type) {
+    case "move":
+      return `m${dx} ${dy}`;
+    case "close":
+      return "z";
+    case "line":
+      if (cmd === "H") return `h${dx}`;
+      if (cmd === "V") return `v${dy}`;
+      return `l${dx} ${dy}`;
+    case "quad":
+      if (cmd === "T") return `t${dx} ${dy}`;
+      return `q${offsetX(segment.control.x)} ${offsetY(
+        segment.control.y
+      )} ${dx} ${dy}`;
+    case "cubic":
+      if (cmd === "S") {
+        return `s${offsetX(segment.control2.x)} ${offsetY(
+          segment.control2.y
+        )} ${dx} ${dy}`;
+      }
+      return `c${offsetX(segment.control1.x)} ${offsetY(
+        segment.control1.y
+      )} ${offsetX(segment.control2.x)} ${offsetY(
+        segment.control2.y
+      )} ${dx} ${dy}`;
+    case "arc":
+      return `a${formatNumber(segment.rx)} ${formatNumber(
+        segment.ry
+      )} ${formatNumber(segment.rotation)} ${segment.arc} ${segment.sweep} ${dx} ${dy}`;
+  }
+};
+
+/** Serialize a segment stream as absolute SVG commands. */
+export const segmentsToAbsoluteCommands = (
+  segments: PathSegment[]
+): string[] => segments.map(absoluteCommand);
+
+/** Serialize a segment stream as relative SVG commands. */
+export const segmentsToRelativeCommands = (
+  segments: PathSegment[]
+): string[] => segments.map(relativeCommand);
